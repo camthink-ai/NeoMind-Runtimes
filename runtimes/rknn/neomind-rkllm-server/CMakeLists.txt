@@ -96,6 +96,17 @@ endif()
 
 if(BUILD_TESTS)
   enable_testing()
+  add_executable(test_prompt_and_parser
+    tests/test_prompt_and_parser.cpp
+  )
+  target_include_directories(test_prompt_and_parser PRIVATE
+    ${CMAKE_CURRENT_SOURCE_DIR}/src
+    ${JSON_INCLUDE_DIR}
+  )
+  target_link_libraries(test_prompt_and_parser PRIVATE neomind_rkllm_core)
+  target_compile_options(test_prompt_and_parser PRIVATE -O3 -Wall -Wextra)
+  add_test(NAME test_prompt_and_parser COMMAND test_prompt_and_parser)
+
   if(RKNN3_INCLUDE_DIR)
     add_executable(test_components
       tests/test_components.cpp

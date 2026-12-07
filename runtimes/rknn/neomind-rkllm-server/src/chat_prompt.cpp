@@ -359,7 +359,12 @@ SparkPromptResult format_spark_prompt(
   if (turns.back().role_marker != kRoleBot) {
     prompt += kBos;
     prompt += kRoleBot;
-    if (opts.enable_thinking) {
+    if (opts.require_tool && res.parse_tools) {
+      prompt += "</think>";
+      res.start_in_thinking = false;
+      res.prefilled_prefix = "<tool_call>" + opts.forced_tool_name;
+      prompt += res.prefilled_prefix;
+    } else if (opts.enable_thinking) {
       prompt += "<think>";
       res.start_in_thinking = true;
     } else {
@@ -467,7 +472,19 @@ SparkPromptResult format_chatml_prompt(
 
   if (!ended_with_assistant) {
     prompt += "<|im_start|>assistant\n";
-    if (opts.enable_thinking) {
+    if (opts.require_tool && res.parse_tools) {
+      if (opts.enable_thinking) {
+        prompt += "<think>\n</think>\n";
+      }
+      res.start_in_thinking = false;
+      if (!opts.forced_tool_name.empty()) {
+        res.prefilled_prefix =
+            "<tool_call>\n{\"name\": \"" + opts.forced_tool_name + "\", \"arguments\": ";
+      } else {
+        res.prefilled_prefix = "<tool_call>\n{\"name\": \"";
+      }
+      prompt += res.prefilled_prefix;
+    } else if (opts.enable_thinking) {
       prompt += "<think>\n";
       res.start_in_thinking = true;
     } else {

@@ -430,6 +430,70 @@ static void test_detect_rep_loop() {
   TEST_ASSERT(!detect_rep_loop(p24, p24.size() - 2));
 }
 
+void test_require_tool_prefilled_prefix_and_parser() {
+  nlohmann::json msgs = nlohmann::json::array({
+      {{"role", "user"}, {"content", "check system"}},
+  });
+  nlohmann::json tools = nlohmann::json::array({
+      {{"type", "function"}, {"function", {{"name", "shell"}, {"parameters", {{"type", "object"}}}}}},
+  });
+
+  // 1) Spark require_tool without forced name
+  SparkPromptOptions opt_req;
+  opt_req.enable_thinking = true;
+  opt_req.tool_choice = "required";
+  opt_req.require_tool = true;
+  auto res_spark = format_spark_prompt(msgs, tools, opt_req);
+  TEST_ASSERT(res_spark.ok);
+  TEST_ASSERT(!res_spark.start_in_thinking);
+  TEST_ASSERT(res_spark.prefilled_prefix == "<tool_call>");
+  TEST_ASSERT(res_spark.text.find("</think><tool_call>") != std::string::npos);
+
+  // Feed prefilled_prefix + simulated NPU continuation into SparkStreamParser
+  std::vector<ParsedToolCall> parsed_spark;
+  StreamCallbacks cb1;
+  cb1.on_tool_call = [&](const ParsedToolCall& tc) { parsed_spark.push_back(tc); };
+  SparkStreamParser p1(res_spark.start_in_thinking, res_spark.parse_tools, cb1);
+  p1.feed(res_spark.prefilled_prefix);
+  p1.feed("shell<arg_key>command</arg_key><arg_value>\"date\"</arg_value></tool_call>");
+  p1.flush();
+  TEST_ASSERT(parsed_spark.size() == 1);
+  TEST_ASSERT(parsed_spark[0].name == "shell");
+  TEST_ASSERT(parsed_spark[0].arguments_json.find("date") != std::string::npos);
+
+  // 2) Spark require_tool WITH forced_tool_name
+  SparkPromptOptions opt_named = opt_req;
+  opt_named.forced_tool_name = "shell";
+  auto res_spark_named = format_spark_prompt(msgs, tools, opt_named);
+  TEST_ASSERT(res_spark_named.prefilled_prefix == "<tool_call>shell");
+
+  std::vector<ParsedToolCall> parsed_named;
+  StreamCallbacks cb2;
+  cb2.on_tool_call = [&](const ParsedToolCall& tc) { parsed_named.push_back(tc); };
+  SparkStreamParser p2(res_spark_named.start_in_thinking, res_spark_named.parse_tools, cb2);
+  p2.feed(res_spark_named.prefilled_prefix);
+  p2.feed("<arg_key>command</arg_key><arg_value>\"uptime\"</arg_value></tool_call>");
+  p2.flush();
+  TEST_ASSERT(parsed_named.size() == 1);
+  TEST_ASSERT(parsed_named[0].name == "shell");
+
+  // 3) ChatML require_tool with forced_tool_name
+  auto res_chatml = format_chatml_prompt(msgs, tools, opt_named);
+  TEST_ASSERT(res_chatml.ok);
+  TEST_ASSERT(!res_chatml.start_in_thinking);
+  TEST_ASSERT(res_chatml.prefilled_prefix == "<tool_call>\n{\"name\": \"shell\", \"arguments\": ");
+  std::vector<ParsedToolCall> parsed_chatml;
+  StreamCallbacks cb3;
+  cb3.on_tool_call = [&](const ParsedToolCall& tc) { parsed_chatml.push_back(tc); };
+  SparkStreamParser p3(res_chatml.start_in_thinking, res_chatml.parse_tools, cb3);
+  p3.feed(res_chatml.prefilled_prefix);
+  p3.feed("{\"command\": \"uname\"}}</tool_call>");
+  p3.flush();
+  TEST_ASSERT(parsed_chatml.size() == 1);
+  TEST_ASSERT(parsed_chatml[0].name == "shell");
+  TEST_ASSERT(parsed_chatml[0].arguments_json.find("uname") != std::string::npos);
+}
+
 int main() {
   test_spark_prompt();
   test_chatml_prompt_and_image_helpers();
@@ -441,6 +505,7 @@ int main() {
   test_detect_rep_loop();
   test_sampler_large_vocab_paths();
   test_sampler_reset_and_streaming_topk();
+  test_require_tool_prefilled_prefix_and_parser();
   std::printf("All clean-room neomind-rkllm-server component unit tests PASSED.\n");
   return 0;
 }

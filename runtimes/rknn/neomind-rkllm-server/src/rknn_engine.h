@@ -47,6 +47,7 @@ struct GenerateRequest {
   bool enable_thinking = true;
   bool parse_tools = false;
   bool start_in_thinking = true;
+  std::string prefilled_prefix;
   bool cache_prompt = true;
   std::string reasoning_format = "deepseek";  // deepseek | auto | none
 

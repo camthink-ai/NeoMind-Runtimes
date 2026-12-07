@@ -789,6 +789,7 @@ void HttpServer::handle_client(int client_fd) {
     greq.enable_thinking = popts.enable_thinking;
     greq.parse_tools = formatted.parse_tools;
     greq.start_in_thinking = formatted.start_in_thinking;
+    greq.prefilled_prefix = std::move(formatted.prefilled_prefix);
     greq.reasoning_format = cfg_.default_reasoning_format;
     if (j.contains("reasoning_format") && j["reasoning_format"].is_string()) {
       greq.reasoning_format = j["reasoning_format"].get<std::string>();

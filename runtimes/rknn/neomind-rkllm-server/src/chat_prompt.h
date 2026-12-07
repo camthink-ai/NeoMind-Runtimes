@@ -29,6 +29,7 @@ struct SparkPromptResult {
   std::vector<std::string> audios;
   bool start_in_thinking = false;
   bool parse_tools = false;
+  std::string prefilled_prefix;
 };
 
 // Apply llama-server's native `image_data: [{"id": <int>, "data": "<b64>"}]`

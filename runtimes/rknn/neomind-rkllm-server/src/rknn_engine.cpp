@@ -1839,6 +1839,9 @@ GenerateStats RknnEngine::generate(const PreparedRequest& prep, const EngineCall
         run.stop_requested = true;
         rknn3_session_stop(sess_);
       });
+  if (!req.prefilled_prefix.empty()) {
+    parser.feed(req.prefilled_prefix);
+  }
 
   run.parser = &parser;
   active_ = &run;
