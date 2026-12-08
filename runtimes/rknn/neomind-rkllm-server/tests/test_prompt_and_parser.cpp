@@ -8,6 +8,7 @@
 #include <vector>
 
 #include "chat_prompt.h"
+#include "rep_guard.h"
 #include "stream_parser.h"
 
 #define TEST_ASSERT(cond)                                                              \
@@ -81,6 +82,59 @@ int main() {
   TEST_ASSERT(parsed_chatml.size() == 1);
   TEST_ASSERT(parsed_chatml[0].name == "shell");
   TEST_ASSERT(parsed_chatml[0].arguments_json.find("uname") != std::string::npos);
+
+  // 4) Phase-2 loop/length guardrails (rep_guard.h)
+  {
+    // 4a. Short exact loop (period=3 x 8)
+    std::vector<int32_t> short_loop;
+    for (int r = 0; r < 8; ++r) {
+      short_loop.push_back(101);
+      short_loop.push_back(202);
+      short_loop.push_back(303);
+    }
+    TEST_ASSERT(detect_rep_loop(short_loop, 0));
+
+    // 4b. Long-period exact loop (period=80 x 3)
+    std::vector<int32_t> long_loop;
+    for (int r = 0; r < 3; ++r) {
+      for (int i = 0; i < 80; ++i) {
+        long_loop.push_back(1000 + i);
+      }
+    }
+    TEST_ASSERT(detect_rep_loop(long_loop, 0));
+
+    // 4c. Drifting / numbered loop over 320 tokens (counter changes every 24 tokens)
+    std::vector<int32_t> drift_loop;
+    for (int r = 0; r < 14; ++r) {
+      for (int i = 0; i < 23; ++i) {
+        drift_loop.push_back(500 + i);
+      }
+      drift_loop.push_back(9000 + r);
+    }
+    TEST_ASSERT(drift_loop.size() >= 320);
+    TEST_ASSERT(detect_rep_loop(drift_loop, 0));
+
+    // 4d. Legitimate multi-widget JSON/structured output (shared short keys, distinct fields/values)
+    std::vector<int32_t> multi_widget;
+    for (int w = 0; w < 18; ++w) {
+      // Shared 4-token key boilerplate, then 16 unique tokens per widget (20 * 18 = 360 tokens)
+      multi_widget.push_back(42);
+      multi_widget.push_back(43);
+      multi_widget.push_back(44);
+      multi_widget.push_back(45);
+      for (int j = 0; j < 16; ++j) {
+        multi_widget.push_back(20000 + w * 100 + j);
+      }
+    }
+    TEST_ASSERT(multi_widget.size() == 360);
+    TEST_ASSERT(!detect_rep_loop(multi_widget, 0));
+
+    // 4e. Phase-2 token caps
+    TEST_ASSERT(phase2_max_tokens_cap(7164, 50000, true) == 2048);
+    TEST_ASSERT(phase2_max_tokens_cap(7164, 50000, false) == 3072);
+    TEST_ASSERT(phase2_max_tokens_cap(512, 50000, true) == 512);
+    TEST_ASSERT(phase2_max_tokens_cap(-5, 50000, true) == 0);
+  }
 
   std::printf("neomind-rkllm-server require_tool prefilled prefix tests PASSED.\n");
   return 0;

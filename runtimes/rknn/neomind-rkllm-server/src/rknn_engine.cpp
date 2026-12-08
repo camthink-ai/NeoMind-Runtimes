@@ -1886,7 +1886,7 @@ GenerateStats RknnEngine::generate(const PreparedRequest& prep, const EngineCall
     const int close_len = static_cast<int>(think_close_seq_.size());
     const int rem_new = sopts.max_new_tokens - run.gen_tokens - close_len;
     const int rem_ctx = max_ctx_ - (stats.prompt_tokens + run.gen_tokens + close_len) - 1;
-    const int phase2_max = std::min(rem_new, rem_ctx);
+    const int phase2_max = phase2_max_tokens_cap(rem_new, rem_ctx, req.parse_tools);
     if (phase2_max > 0) {
       parser.feed(think_close_text_);
       run.gen_token_ids.insert(run.gen_token_ids.end(), think_close_seq_.begin(), think_close_seq_.end());
@@ -1973,11 +1973,12 @@ GenerateStats RknnEngine::generate(const PreparedRequest& prep, const EngineCall
   }
 
   std::fprintf(stderr,
-               "[req %d] kind=%s prompt=%d reused=%d feed=%d gen=%d think=%d forceclose=%d "
+               "[req %d] kind=%s prompt=%d reused=%d feed=%d gen=%d think=%d forceclose=%d repguard=%d "
                "finish=%s tok=%.1fms clr=%.1fms pf=%.1fms dc=%.1fms ret=%d (rstate pf=%llu dc=%llu total=%llu)\n",
                req_id, kv_match_kind_str(plan.kind), stats.prompt_tokens, stats.reused_tokens,
                stats.prefill_tokens, stats.completion_tokens, stats.thinking_tokens,
-               stats.forced_answer_close ? 1 : 0, stats.finish_reason.c_str(),
+               stats.forced_answer_close ? 1 : 0, stats.guard_triggered ? 1 : 0,
+               stats.finish_reason.c_str(),
                stats.tokenize_ms, stats.clear_kv_ms, stats.prefill_ms, stats.decode_ms, stats.ret,
                static_cast<unsigned long long>(rstate.n_prefill_tokens),
                static_cast<unsigned long long>(rstate.n_decode_tokens),
