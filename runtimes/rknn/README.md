@@ -1,4 +1,4 @@
-# RKNN3 Runtime (`neomind-rkllm-server`, Rockchip RK3572 / RK1828) — Active (`v0.5.1`)
+# RKNN3 Runtime (`neomind-rkllm-server`, Rockchip RK3572 / RK1828) — Active (`v0.5.2`)
 
 Clean-room OpenAI-compatible HTTP inference server (**CamThink NeoMind RKNN3 Runtime License**) for Rockchip
 RKNPU3 (`RK1828` coprocessor + `RK3572` host on-chip `/dev/rknpu3`), hosted cleanly without
@@ -9,7 +9,7 @@ redistributing any Rockchip proprietary binaries.
 - **Previous blocker (2026-10)**: Redistributing Rockchip's proprietary `librknn3_api.so` /
   `librknn3_api_rkcp.so` or wrapping AGPL/GPL-3.0 code was disallowed without written
   permission from Rockchip.
-- **Solution (`neomind-rkllm-server` v0.5.1)**:
+- **Solution (`neomind-rkllm-server` v0.5.2)**:
   1. Written from scratch by CamThink under the **CamThink NeoMind RKNN3 Runtime License** in `runtimes/rknn/neomind-rkllm-server/`
      (uses only Apache-2.0 headers/tokenizer from `airockchip/rknn3-model-zoo`, MIT `nlohmann/json`, and MIT/PD `stb_image`).
   2. **Commercial Hardware Restriction**: Free for commercial & non-commercial use on official CamThink hardware and for non-commercial evaluation; **commercial use on non-CamThink hardware requires prior written authorization from CamThink (`https://www.camthink.ai`)**.
@@ -30,7 +30,7 @@ redistributing any Rockchip proprietary binaries.
 
 ## Verified RK3572 + RK1828 Benchmarks (`Spark-X2.6-1.7B-65536`, 64K ctx)
 
-- **Decode speed (`v0.5.1`, `--sampling-mode auto` device sampling)**: `90.61 tok/s` avg (`102.69 tok/s` max `<4K` ctx; `78.93 tok/s` overall avg across 64K agent workloads), two-phase `thinking_budget` close + streaming repetition guard (`0` `finish=length` runaways across 227 `canary24` requests), low-RAM (`<=4GB`) automatic checkpoint safeguard (`RssAnon <= 308.8 MB`, zero OOM)
+- **Decode speed (`v0.5.2`, `--sampling-mode auto` device sampling)**: `90.61 tok/s` avg (`102.69 tok/s` max `<4K` ctx; `78.93 tok/s` overall avg across 64K agent workloads), forced `tool_choice` `<tool_call>` prefill, two-phase `thinking_budget` close + bounded `phase2_max_tokens_cap` + long-period/8-gram streaming repetition guard (`0` `finish=length` runaways across 227 `canary24` requests; 24-case RK1828 eval `0/24 -> 7/24 PASS`, `missing_tool 22 -> 11`), low-RAM (`<=4GB`) automatic checkpoint safeguard (`RssAnon <= 308.8 MB`, zero OOM)
 - **Native VLM companion (`MiniCPM-V-4.7-1B` on `/dev/rknpu3`)**: `9.63 – 9.66 tok/s` (+34% over `v0.4.0`)
 - **4-turn KV prefix cache rewind (`4096 → 8192 → 10240`)**: `ret=0`, `--ckpt-interval 2048`
 - **NPU DDR usage**: `3835 / 5120 MB` (`rknn-smi info -t memory`)
@@ -41,8 +41,8 @@ redistributing any Rockchip proprietary binaries.
   - `GET /slots`, `POST /tokenize`, `POST /detokenize`, `OPTIONS` CORS preflight, and `--api-key` Bearer enforcement
   - `POST /v1/chat/completions` & `POST /chat/completions` (SSE + non-stream, `image_url`, `input_image`, Anthropic `image.source.base64`, `llama-server` `image_data` + `[img-N]`, `input_audio` validation, `stop` sequences, `reasoning_format` `deepseek|auto|none`, `response_format` `json_object`/`json_schema`, `<think>` / `<|tool_call|>` parsing)
   - Common `llama-server` CLI aliases: `-c`/`--ctx-size`, `--alias`, `--mmproj`, `-n`/`--n-predict`, `--repeat-penalty`, `--reasoning-format`, `--api-key`, `-np`/`--parallel`, `--jinja`, `--no-webui`
-  - Archive SHA-256 (`neomind-rkllm-server-v0.5.1-linux-aarch64-rknn3.tar.gz`): `7bc8c00a43a377515d865b4ba048ad94a66264d4c1b6dc228380263a71777045`
-  - `-v` / `--version` -> `neomind-rkllm-server version: 0.5.1 (rknn3)`
+  - Archive SHA-256 (`neomind-rkllm-server-v0.5.2-linux-aarch64-rknn3.tar.gz`): `a9fc84a546a1b42426f3a70594648f6412837a4c8a0fe6183bd7999861a9b757`
+  - `-v` / `--version` -> `neomind-rkllm-server version: 0.5.2 (rknn3)`
 
 ## Device Integration in NeoMind `v1.4.6+`
 

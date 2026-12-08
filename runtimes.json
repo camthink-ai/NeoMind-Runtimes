@@ -16,14 +16,14 @@
    "sha256": "04cd7ce1d5d3f4217cc0346010e5212035688afccfb47a15f12bf19f5a9850e0"
   },
   "rknn3": {
-   "tag": "v0.5.1",
-   "asset": "neomind-rkllm-server-v0.5.1-linux-aarch64-rknn3.tar.gz",
-   "sha256": "7bc8c00a43a377515d865b4ba048ad94a66264d4c1b6dc228380263a71777045"
+   "tag": "v0.5.2",
+   "asset": "neomind-rkllm-server-v0.5.2-linux-aarch64-rknn3.tar.gz",
+   "sha256": "a9fc84a546a1b42426f3a70594648f6412837a4c8a0fe6183bd7999861a9b757"
   }
  },
  "notes": {
-  "zh": "llama.cpp 升级至 b12977；RKNN3 升级至 v0.5.1，开启设备端高速采样、思考预算与复读熔断，并优化低内存稳定性。",
-  "en": "Updates llama.cpp to b12977 and RKNN3 to v0.5.1 with faster device-side sampling, thinking-budget & loop guards, and lower memory usage."
+  "zh": "llama.cpp 升级至 b12977；RKNN3 升级至 v0.5.2，新增强制工具调用 <tool_call> 前缀预填、长周期复读熔断与 Phase-2 长度上限保护。",
+  "en": "Updates llama.cpp to b12977 and RKNN3 to v0.5.2 with forced tool_choice <tool_call> prefill, long-period repetition guard, and bounded phase-2 output cap."
  },
  "min_platform": "0.0.1"
 }
