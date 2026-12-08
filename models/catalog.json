@@ -267,9 +267,10 @@
             "max_ctx": 65536,
             "default_thinking": true,
             "min_ram_mb": 512,
-            "temperature": 0.6,
-            "top_p": 0.85,
-            "top_k": 20,
+            "temperature": 1.0,
+            "top_p": 0.95,
+            "top_k": 0,
+            "repeat_penalty": 1.0,
             "notes": "RK1828 NPU · 64K ctx · Up to 100+ tok/s · Apache-2.0",
             "recommended": true,
             "files": [
