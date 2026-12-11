@@ -8,7 +8,7 @@
 
 namespace neomind_rkllm {
 
-inline constexpr const char* kServerVersion = "0.5.2";
+inline constexpr const char* kServerVersion = "0.5.4";
 
 struct ServerConfig {
   std::string model_path;
@@ -61,6 +61,9 @@ struct ServerConfig {
   int min_rewind_tokens = 0;
   bool ckpt_tail_overwrite = false;
   bool kv_direct_rewind = true;
+  bool kv_replay_reasoning = true;
+  std::string cpu_affinity = "auto";
+  int prefill_chunk_size = 4096;  // 0 = disable chunked prefill
   int request_timeout_sec = 1800;
   int max_connections = 32;
   int max_queue = 8;

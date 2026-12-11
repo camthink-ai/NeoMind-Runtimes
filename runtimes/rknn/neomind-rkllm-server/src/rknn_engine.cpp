@@ -15,6 +15,14 @@
 #include <sys/stat.h>
 #include <unistd.h>
 
+#if defined(__linux__) && defined(__GLIBC__)
+#include <malloc.h>
+#endif
+
+#ifdef __ARM_NEON
+#include <arm_neon.h>
+#endif
+
 #define STB_IMAGE_IMPLEMENTATION
 #define STBI_NO_FAILURE_STRINGS
 #include "stb_image.h"
@@ -212,8 +220,17 @@ int RknnEngine::load_embedding(const std::string& path) {
     const size_t avail = read_mem_available_bytes();
     const bool warm = (avail / 3u >= embed_size_);
     madvise(embed_map_, embed_size_, warm ? MADV_WILLNEED : MADV_RANDOM);
-    std::fprintf(stderr, "[engine] embed mmap bytes=%zu mem_avail_mb=%zu madvise=%s\n",
-                 embed_size_, avail / (1024u * 1024u), warm ? "WILLNEED" : "RANDOM");
+    size_t hot_bytes = 0;
+    if (!warm && avail >= 256ULL * 1024ULL * 1024ULL) {
+      hot_bytes = std::min(embed_size_, std::min<size_t>(64ULL << 20, avail / 12u));
+      hot_bytes &= ~size_t(4095);
+      if (hot_bytes > 0) {
+        madvise(embed_map_, hot_bytes, MADV_WILLNEED);
+      }
+    }
+    std::fprintf(stderr, "[engine] embed mmap bytes=%zu mem_avail_mb=%zu madvise=%s hot_warm_mb=%zu\n",
+                 embed_size_, avail / (1024u * 1024u), warm ? "WILLNEED" : "RANDOM",
+                 hot_bytes / (1024u * 1024u));
   } else {
     embed_map_ = nullptr;
     std::fprintf(stderr, "[engine] mmap embed failed, falling back to pread: %s\n", path.c_str());
@@ -913,14 +930,12 @@ int RknnEngine::init(const ServerConfig& cfg) {
   think_close_seq_.clear();
   think_close_text_.clear();
   if (think_close_id_ >= 0) {
-    if (vocab_.linefeed_id >= 0) {
-      think_close_seq_ = {vocab_.linefeed_id, think_close_id_, vocab_.linefeed_id, vocab_.linefeed_id};
-    } else {
-      think_close_seq_ = {think_close_id_};
-    }
-    think_close_text_ = tokenizer_->Decode(think_close_seq_.data(), static_cast<int32_t>(think_close_seq_.size()));
+    // Emit only `</think>` without extra `\n` / `\n\n` tokens so `forceclose=1`
+    // avoids LF BPE-merge drift across subsequent turns and saves 3 tokens.
+    think_close_seq_ = {think_close_id_};
+    think_close_text_ = tokenizer_->TokenToPiece(think_close_id_);
     if (think_close_text_.empty()) {
-      think_close_text_ = "\n</think>\n\n";
+      think_close_text_ = "</think>";
     }
   }
 
@@ -979,6 +994,7 @@ int RknnEngine::init(const ServerConfig& cfg) {
     }
   }
 
+  effective_ckpt_count_ = 0;
   if (cfg_.kv_enable && effective_ckpt_interval_ > 0 && max_ctx_ > cfg_.ckpt_start + effective_ckpt_interval_) {
     rknn3_kvcache_policy_param kvp{};
     kvp.save_checkpoint.checkpoint_start_pos = cfg_.ckpt_start;
@@ -992,6 +1008,7 @@ int RknnEngine::init(const ServerConfig& cfg) {
     if (ret != RKNN3_SUCCESS) {
       std::fprintf(stderr, "[engine] warning: set_kvcache_policy(SAVE_CHECKPOINT) ret=%d\n", ret);
     } else {
+      effective_ckpt_count_ = static_cast<size_t>(want);
       std::fprintf(stderr, "[engine] kvcache checkpoint policy enabled: start=%d interval=%d count=%lld overwrite=%d\n",
                    cfg_.ckpt_start, effective_ckpt_interval_, static_cast<long long>(want),
                    cfg_.ckpt_tail_overwrite ? 1 : 0);
@@ -1042,8 +1059,56 @@ int RknnEngine::init(const ServerConfig& cfg) {
                          tokenizer_->TokenToPiece(vocab_.special_bos_id[0]) == "<|im_start|>");
     uses_chatml_ = bos_im_start || has_vision_;
   }
-  std::fprintf(stderr, "[engine] chat_format=%s has_vision=%d\n",
-               uses_chatml_ ? "chatml" : "spark", has_vision_ ? 1 : 0);
+  inc_tok_delim_ = uses_chatml_
+      ? "<|im_end|>\n"
+      : "<\xEF\xBD\x9C" "end\xE2\x96\x81of\xE2\x96\x81sentence\xEF\xBD\x9C>";
+  {
+    std::lock_guard<std::mutex> lk(tok_mu_);
+    const std::string bos_marker = "<\xEF\xBD\x9Cstart\xE2\x96\x81of\xE2\x96\x81sentence\xEF\xBD\x9C>";
+    const std::string a = uses_chatml_
+        ? "<|im_start|>system\nYou are a helpful assistant.<|im_end|>\n"
+        : (bos_marker + "<|System|>\nyou are a helpful assistant." + inc_tok_delim_);
+    const std::string b_bos = uses_chatml_
+        ? "<|im_start|>user\nHello<|im_end|>\n<|im_start|>assistant\n"
+        : (bos_marker + "<|User|>Hello" + inc_tok_delim_ + bos_marker + "<|Bot|><think>");
+    const std::string b_plain = "hello world";
+    auto tok_cont = [&](const std::string& s, bool strip_first) {
+      std::vector<int32_t> v = tokenize_text_locked(s);
+      if (strip_first && !v.empty() && vocab_.n_special_bos_id > 0 &&
+          v[0] == vocab_.special_bos_id[0]) {
+        v.erase(v.begin());
+      }
+      return v;
+    };
+    auto verify_mode = [&](bool strip_first) -> bool {
+      auto check = [&](const std::string& tail) -> bool {
+        std::vector<int32_t> full = tokenize_text_locked(a + tail);
+        std::vector<int32_t> combined = tokenize_text_locked(a);
+        std::vector<int32_t> part_b = tok_cont(tail, strip_first);
+        combined.insert(combined.end(), part_b.begin(), part_b.end());
+        return !full.empty() && full == combined;
+      };
+      return check(b_bos) && check(b_plain);
+    };
+    inc_tok_verified_ = false;
+    inc_tok_strip_first_bos_ = false;
+    if (verify_mode(false)) {
+      inc_tok_verified_ = true;
+      inc_tok_strip_first_bos_ = false;
+    } else if (verify_mode(true)) {
+      inc_tok_verified_ = true;
+      inc_tok_strip_first_bos_ = true;
+    }
+    tok_cache_text_.clear();
+    tok_cache_tokens_.clear();
+    tok_cache_bounds_.clear();
+  }
+  std::fprintf(stderr,
+               "[engine] chat_format=%s has_vision=%d incremental_tokenize=%d (strip_bos=%d) "
+               "prefill_chunk_size=%d\n",
+               uses_chatml_ ? "chatml" : "spark", has_vision_ ? 1 : 0,
+               inc_tok_verified_ ? 1 : 0, inc_tok_strip_first_bos_ ? 1 : 0,
+               cfg_.prefill_chunk_size);
 
   return 0;
 }
@@ -1105,7 +1170,64 @@ std::vector<int32_t> RknnEngine::tokenize_piece_locked(const std::string& text, 
 
 std::vector<int32_t> RknnEngine::tokenize_text(const std::string& text) const {
   std::lock_guard<std::mutex> lk(tok_mu_);
-  return tokenize_text_locked(text);
+  if (!inc_tok_verified_ || inc_tok_delim_.empty() || text.empty()) {
+    return tokenize_text_locked(text);
+  }
+  const size_t min_b = std::min(text.size(), tok_cache_text_.size());
+  size_t lcp_b = 0;
+  while (lcp_b < min_b && text[lcp_b] == tok_cache_text_[lcp_b]) {
+    ++lcp_b;
+  }
+  size_t reuse_b = 0;
+  size_t reuse_t = 0;
+  std::vector<std::pair<size_t, size_t>> new_bounds;
+  for (const auto& bnd : tok_cache_bounds_) {
+    if (bnd.first <= lcp_b) {
+      reuse_b = bnd.first;
+      reuse_t = bnd.second;
+      new_bounds.push_back(bnd);
+    } else {
+      break;
+    }
+  }
+
+  std::vector<int32_t> out;
+  out.reserve(text.size() / 2u + 64u);
+  if (reuse_b >= 256u && reuse_t <= tok_cache_tokens_.size()) {
+    out.insert(out.end(), tok_cache_tokens_.begin(),
+               tok_cache_tokens_.begin() + static_cast<std::ptrdiff_t>(reuse_t));
+  } else {
+    reuse_b = 0;
+    new_bounds.clear();
+  }
+
+  size_t cur = reuse_b;
+  while (cur < text.size()) {
+    const size_t pos = text.find(inc_tok_delim_, cur);
+    const size_t seg_end = (pos == std::string::npos) ? text.size() : (pos + inc_tok_delim_.size());
+    std::string seg = text.substr(cur, seg_end - cur);
+    std::vector<int32_t> part = tokenize_text_locked(seg);
+    if (cur > 0 && inc_tok_strip_first_bos_ && !part.empty() &&
+        vocab_.n_special_bos_id > 0 && part[0] == vocab_.special_bos_id[0]) {
+      part.erase(part.begin());
+    }
+    if (part.empty() && !seg.empty()) {
+      tok_cache_text_.clear();
+      tok_cache_tokens_.clear();
+      tok_cache_bounds_.clear();
+      return tokenize_text_locked(text);
+    }
+    out.insert(out.end(), part.begin(), part.end());
+    if (pos != std::string::npos) {
+      new_bounds.emplace_back(seg_end, out.size());
+    }
+    cur = seg_end;
+  }
+
+  tok_cache_text_ = text;
+  tok_cache_tokens_ = out;
+  tok_cache_bounds_ = std::move(new_bounds);
+  return out;
 }
 
 std::vector<int32_t> RknnEngine::tokenize_piece(const std::string& text, bool strip_bos) const {
@@ -1129,6 +1251,28 @@ std::string RknnEngine::detokenize_for_api(std::vector<int32_t> tokens) const {
   return tokenizer_->Decode(tokens.data(), static_cast<int32_t>(tokens.size()));
 }
 
+std::unordered_map<size_t, std::string> RknnEngine::build_reasoning_overrides(
+    bool enable_thinking,
+    const std::string& effort,
+    bool json_mode,
+    const std::string& json_schema,
+    const nlohmann::json& tools,
+    const nlohmann::json& messages,
+    std::vector<ReasoningTurnEntry>* matched_entries) const {
+  if (matched_entries) {
+    matched_entries->clear();
+  }
+  if (!cfg_.kv_enable || !cfg_.kv_replay_reasoning || !enable_thinking ||
+      !resident_valid_atomic_.load(std::memory_order_acquire)) {
+    return {};
+  }
+  const size_t max_replay = (max_ctx_ > 256) ? static_cast<size_t>(max_ctx_ - 256) : static_cast<size_t>(max_ctx_);
+  std::lock_guard<std::mutex> lk(reasoning_mu_);
+  return reasoning_cache_.build_overrides(
+      uses_chatml_, enable_thinking, effort, json_mode, json_schema, tools, messages, max_replay,
+      matched_entries);
+}
+
 int RknnEngine::cb_tokenizer(void* ud, const char* text, int32_t text_len, int32_t* tokens, int32_t max_tokens) {
   auto* self = static_cast<RknnEngine*>(ud);
   std::lock_guard<std::mutex> lk(self->tok_mu_);
@@ -1137,12 +1281,42 @@ int RknnEngine::cb_tokenizer(void* ud, const char* text, int32_t text_len, int32
 
 int RknnEngine::cb_embed(void* ud, int32_t* tokens, uint64_t num_tokens, void* embed, uint64_t len) {
   auto* self = static_cast<RknnEngine*>(ud);
+  if (self->embedding_dim_ <= 0) {
+    return -1;
+  }
   const uint64_t row_bytes = static_cast<uint64_t>(self->embedding_dim_) * sizeof(float16);
   if (len != num_tokens * row_bytes) {
     return -1;
   }
+  auto* dst_base = static_cast<uint8_t*>(embed);
+  if (self->embed_map_) {
+    const auto* src_base = static_cast<const uint8_t*>(self->embed_map_);
+    const int vocab_size = self->vocab_size_;
+    const size_t embed_size = self->embed_size_;
+    for (uint64_t i = 0; i < num_tokens; ++i) {
+      if (i + 1 < num_tokens) {
+        const int32_t next_tid = tokens[i + 1];
+        if (next_tid >= 0 && next_tid < vocab_size) {
+          const size_t next_off = static_cast<size_t>(next_tid) * static_cast<size_t>(row_bytes);
+          if (next_off + row_bytes <= embed_size) {
+            __builtin_prefetch(src_base + next_off, 0, 1);
+          }
+        }
+      }
+      const int32_t tid = tokens[i];
+      if (tid < 0 || tid >= vocab_size) {
+        return -1;
+      }
+      const size_t byte_off = static_cast<size_t>(tid) * static_cast<size_t>(row_bytes);
+      if (byte_off + row_bytes > embed_size) {
+        return -1;
+      }
+      std::memcpy(dst_base + i * row_bytes, src_base + byte_off, static_cast<size_t>(row_bytes));
+    }
+    return 0;
+  }
   for (uint64_t i = 0; i < num_tokens; ++i) {
-    if (self->lookup_embed_row(tokens[i], static_cast<uint8_t*>(embed) + i * row_bytes) != 0) {
+    if (self->lookup_embed_row(tokens[i], dst_base + i * row_bytes) != 0) {
       return -1;
     }
   }
@@ -1188,7 +1362,37 @@ int RknnEngine::cb_output(void* ud, rknn3_tensor* out_tensors, uint32_t n_out, L
             for (size_t c2 = 0; c2 < 16; ++c2) {
               std::memcpy(tile[c2], sbase + c2 * rs.hw + hw0, cnt * sizeof(uint16_t));
             }
-            for (size_t j = 0; j < cnt; ++j) {
+            size_t j = 0;
+#ifdef __ARM_NEON
+            for (; j + 8 <= cnt; j += 8) {
+              for (int g = 0; g < 4; ++g) {
+                const int b = g * 4;
+                uint16x8_t q0 = vld1q_u16(&tile[b + 0][j]);
+                uint16x8_t q1 = vld1q_u16(&tile[b + 1][j]);
+                uint16x8_t q2 = vld1q_u16(&tile[b + 2][j]);
+                uint16x8_t q3 = vld1q_u16(&tile[b + 3][j]);
+                uint16x8x2_t p01 = vtrnq_u16(q0, q1);
+                uint16x8x2_t p23 = vtrnq_u16(q2, q3);
+                uint32x4x2_t s02 = vtrnq_u32(vreinterpretq_u32_u16(p01.val[0]),
+                                             vreinterpretq_u32_u16(p23.val[0]));
+                uint32x4x2_t s13 = vtrnq_u32(vreinterpretq_u32_u16(p01.val[1]),
+                                             vreinterpretq_u32_u16(p23.val[1]));
+                uint16x8_t c04 = vreinterpretq_u16_u32(s02.val[0]);
+                uint16x8_t c26 = vreinterpretq_u16_u32(s02.val[1]);
+                uint16x8_t c15 = vreinterpretq_u16_u32(s13.val[0]);
+                uint16x8_t c37 = vreinterpretq_u16_u32(s13.val[1]);
+                vst1_u16(dbase + (hw0 + j + 0) * 16 + b, vget_low_u16(c04));
+                vst1_u16(dbase + (hw0 + j + 1) * 16 + b, vget_low_u16(c15));
+                vst1_u16(dbase + (hw0 + j + 2) * 16 + b, vget_low_u16(c26));
+                vst1_u16(dbase + (hw0 + j + 3) * 16 + b, vget_low_u16(c37));
+                vst1_u16(dbase + (hw0 + j + 4) * 16 + b, vget_high_u16(c04));
+                vst1_u16(dbase + (hw0 + j + 5) * 16 + b, vget_high_u16(c15));
+                vst1_u16(dbase + (hw0 + j + 6) * 16 + b, vget_high_u16(c26));
+                vst1_u16(dbase + (hw0 + j + 7) * 16 + b, vget_high_u16(c37));
+              }
+            }
+#endif
+            for (; j < cnt; ++j) {
               uint16_t* drow = dbase + (hw0 + j) * 16;
               for (size_t c2 = 0; c2 < 16; ++c2) {
                 drow[c2] = tile[c2][j];
@@ -1333,6 +1537,9 @@ int RknnEngine::cb_sampling(void* ud, float16* logits, char* logits_name) {
   if (!run || !run->sampler) {
     return 0;
   }
+  if (run->prefill_only_chunk) {
+    return 0;
+  }
   if (!run->first_token_seen) {
     run->first_token_seen = true;
     run->first_token_us = now_us();
@@ -1356,6 +1563,9 @@ int RknnEngine::cb_result(void* ud, RKLLMResult* result, LLMCallState state) {
   }
   if (state == RKLLM_RUN_ERROR) {
     run->run_error = true;
+    return 0;
+  }
+  if (run->prefill_only_chunk) {
     return 0;
   }
   if (state == RKLLM_RUN_NORMAL && result && result->num_tokens > 0 && run->parser) {
@@ -1388,27 +1598,60 @@ int RknnEngine::cb_result(void* ud, RKLLMResult* result, LLMCallState state) {
         (run->device_sampling && run->forced_close_active && self->think_close_id_ >= 0 &&
          result->num_tokens == 1 && result->token_ids &&
          result->token_ids[0] == self->think_close_id_);
-    if (!suppress_stray_close) {
-      std::string piece;
-      {
-        std::lock_guard<std::mutex> lk(self->tok_mu_);
-        if (result->num_tokens == 1) {
-          piece = self->tokenizer_->TokenToPiece(result->token_ids[0]);
-        } else {
-          piece = self->tokenizer_->Decode(result->token_ids, result->num_tokens);
-        }
+    auto is_eos_tid = [&](int32_t tid) -> bool {
+      for (int e : self->eos_ids_) {
+        if (tid == e) return true;
       }
-      if (!piece.empty()) {
-        run->parser->feed(piece);
+      return false;
+    };
+    bool has_non_eos = false;
+    bool has_eos = false;
+    if (result->token_ids) {
+      for (int32_t k = 0; k < result->num_tokens; ++k) {
+        if (is_eos_tid(result->token_ids[k])) has_eos = true;
+        else has_non_eos = true;
+      }
+    }
+    std::string piece;
+    if (!suppress_stray_close || has_non_eos) {
+      std::lock_guard<std::mutex> lk(self->tok_mu_);
+      if (result->num_tokens == 1 && result->token_ids) {
+        piece = self->tokenizer_->TokenToPiece(result->token_ids[0]);
+      } else if (result->token_ids) {
+        piece = self->tokenizer_->Decode(result->token_ids, result->num_tokens);
+      }
+    }
+    if (!suppress_stray_close && !piece.empty()) {
+      run->parser->feed(piece);
+    }
+    if (has_non_eos) {
+      if (!has_eos) {
+        run->raw_gen_text += piece;
+      } else if (result->token_ids) {
+        std::vector<int32_t> non_eos;
+        non_eos.reserve(static_cast<size_t>(result->num_tokens));
+        for (int32_t k = 0; k < result->num_tokens; ++k) {
+          if (!is_eos_tid(result->token_ids[k])) {
+            non_eos.push_back(result->token_ids[k]);
+          }
+        }
+        if (!non_eos.empty()) {
+          std::lock_guard<std::mutex> lk(self->tok_mu_);
+          run->raw_gen_text +=
+              self->tokenizer_->Decode(non_eos.data(), static_cast<int32_t>(non_eos.size()));
+        }
       }
     }
     if (run->device_sampling && !run->stop_requested) {
+      const size_t ch_len = (run->gen_token_ids.size() > run->channel_start_idx)
+                                ? (run->gen_token_ids.size() - run->channel_start_idx)
+                                : 0;
       if (run->in_thinking && run->thinking_budget > 0 &&
           run->thinking_tokens >= run->thinking_budget && self->think_close_id_ >= 0) {
         run->thinking_budget_hit = true;
         run->stop_requested = true;
         rknn3_session_stop(self->sess_);
-      } else if (detect_rep_loop(run->gen_token_ids, run->channel_start_idx)) {
+      } else if (detect_rep_loop(run->gen_token_ids, run->channel_start_idx, (ch_len & 7u) == 0u)) {
         run->rep_guard_hit = true;
         if (run->in_thinking && self->think_close_id_ >= 0) {
           run->thinking_budget_hit = true;
@@ -1444,6 +1687,7 @@ int RknnEngine::prepare_request(
     std::string& err) const {
   out = PreparedRequest{};
   out.req = req;
+  out.applied_reasoning_entries = req.applied_reasoning_entries;
   const bool has_images = !req.images.empty();
   if (has_images && !has_vision_) {
     err = "multimodal image input received but --vision encoder is not loaded";
@@ -1468,7 +1712,11 @@ int RknnEngine::prepare_request(
     }
     const size_t est_img_toks = req.images.size() * static_cast<size_t>(vision_n_tokens_);
     if (est_img_toks >= static_cast<size_t>(max_ctx_)) {
-      err = "multimodal prompt exceeds max_context_len";
+      out.overflow_prompt_tokens = static_cast<int>(est_img_toks);
+      out.overflow_max_ctx = max_ctx_;
+      err = "request (" + std::to_string(est_img_toks) +
+            " tokens) exceeds the available context size (" +
+            std::to_string(max_ctx_) + " tokens)";
       return -1;
     }
     out.images.reserve(req.images.size());
@@ -1511,7 +1759,11 @@ int RknnEngine::prepare_request(
       return -1;
     }
     if (static_cast<int>(out.prompt_tokens.size()) >= max_ctx_) {
-      err = "prompt exceeds max_context_len";
+      out.overflow_prompt_tokens = static_cast<int>(out.prompt_tokens.size());
+      out.overflow_max_ctx = max_ctx_;
+      err = "request (" + std::to_string(out.prompt_tokens.size()) +
+            " tokens) exceeds the available context size (" +
+            std::to_string(max_ctx_) + " tokens)";
       return -1;
     }
   }
@@ -1707,7 +1959,7 @@ GenerateStats RknnEngine::generate(const PreparedRequest& prep, const EngineCall
   const size_t ckpt_align = (effective_ckpt_interval_ > 0) ? static_cast<size_t>(effective_ckpt_interval_) : 0;
   const size_t min_rewind = (cfg_.min_rewind_tokens > 0) ? static_cast<size_t>(cfg_.min_rewind_tokens) : 0;
   KvPlan plan = (has_images || !recurrent_states_.empty())
-                    ? KvPlan{KvMatchKind::Uncached, 0, 0, true, false, 0, 0}
+                    ? KvPlan{KvMatchKind::Uncached, 0, 0, 0, true, false, 0, 0}
                     : plan_kv_prefix(
                           resident_tokens_,
                           resident_valid_,
@@ -1717,7 +1969,10 @@ GenerateStats RknnEngine::generate(const PreparedRequest& prep, const EngineCall
                           req.cache_prompt,
                           ckpt_align,
                           min_rewind,
-                          direct_rewind_align_);
+                          direct_rewind_align_,
+                          static_cast<size_t>(cfg_.ckpt_start),
+                          effective_ckpt_count_,
+                          cfg_.ckpt_tail_overwrite);
 
   const int64_t clr_start_us = now_us();
   if (plan.need_keep_n) {
@@ -1737,8 +1992,13 @@ GenerateStats RknnEngine::generate(const PreparedRequest& prep, const EngineCall
   if (plan.need_clear_all) {
     rknn3_session_clear_kvcache(sess_, RKNN3_KVCACHE_CLEAR_ALL, nullptr);
     resident_valid_ = false;
+    resident_valid_atomic_.store(false, std::memory_order_release);
     resident_tokens_.clear();
     ckpt_hi_ = 0;
+    {
+      std::lock_guard<std::mutex> rlk(reasoning_mu_);
+      reasoning_cache_.clear();
+    }
   }
   stats.clear_kv_ms = static_cast<double>(now_us() - clr_start_us) / 1000.0;
 
@@ -1828,11 +2088,32 @@ GenerateStats RknnEngine::generate(const PreparedRequest& prep, const EngineCall
     run.gen_token_ids.reserve(static_cast<size_t>(reserve_n));
   }
 
+  std::string gen_content_acc;
+  nlohmann::json gen_tool_calls_acc = nlohmann::json::array();
+  StreamCallbacks parser_cb = cb.stream;
+  const bool track_reasoning_replay =
+      cfg_.kv_enable && cfg_.kv_replay_reasoning && !has_images && recurrent_states_.empty() &&
+      req.cache_prompt && req.enable_thinking && req.turn_prefix_hash != 0;
+  if (track_reasoning_replay) {
+    auto orig_content = cb.stream.on_content;
+    parser_cb.on_content = [orig_content, &gen_content_acc](const std::string& s) {
+      gen_content_acc += s;
+      if (orig_content) orig_content(s);
+    };
+    auto orig_tc = cb.stream.on_tool_call;
+    parser_cb.on_tool_call = [orig_tc, &gen_tool_calls_acc](const ParsedToolCall& tc) {
+      gen_tool_calls_acc.push_back({
+          {"function", {{"name", tc.name}, {"arguments", tc.arguments_json}}},
+      });
+      if (orig_tc) orig_tc(tc);
+    };
+  }
+
   const bool inline_thinking = (req.reasoning_format == "none");
   SparkStreamParser parser(
       req.start_in_thinking,
       req.parse_tools,
-      cb.stream,
+      parser_cb,
       inline_thinking,
       req.stops,
       [&]() {
@@ -1872,14 +2153,51 @@ GenerateStats RknnEngine::generate(const PreparedRequest& prep, const EngineCall
   const bool can_phase2_close =
       run.device_sampling && req.start_in_thinking &&
       think_close_id_ >= 0 && !think_close_seq_.empty();
-  rknn3_llm_input input = make_input(0, actual_feed_tokens);
-  rknn3_llm_infer_param infer{};
-  infer.keep_history = (plan.keep_history != 0 || can_phase2_close) ? 1 : 0;
-  infer.max_new_tokens = sopts.max_new_tokens;
-  int ret = rknn3_session_run(sess_, &input, 1, &infer);
+  const auto prefill_slices = plan_prefill_chunks(
+      actual_feed_tokens,
+      (!has_images && cfg_.prefill_chunk_size > 0) ? cfg_.prefill_chunk_size : 0,
+      prefill_chunk_len_);
+
+  int ret = RKNN3_SUCCESS;
+  int fed_tokens = 0;
+  bool aborted_mid_prefill = false;
+  for (const auto& sl : prefill_slices) {
+    if (shutting_down_.load(std::memory_order_relaxed) ||
+        (run.is_aborted && run.is_aborted())) {
+      run.stop_requested = true;
+      aborted_mid_prefill = true;
+      break;
+    }
+    rknn3_llm_input slice_in = make_input(sl.offset, sl.count);
+    rknn3_llm_infer_param slice_infer{};
+    if (sl.prefill_only) {
+      slice_infer.keep_history = 1;
+      slice_infer.max_new_tokens = 1;
+      slice_infer.prefill_only = true;
+      slice_infer.disable_sampling = true;
+      run.prefill_only_chunk = true;
+      ret = rknn3_session_run(sess_, &slice_in, 1, &slice_infer);
+      run.prefill_only_chunk = false;
+      if (ret != RKNN3_SUCCESS || run.run_error) {
+        break;
+      }
+      fed_tokens += sl.count;
+      if (cb.on_prefill_progress) {
+        cb.on_prefill_progress(fed_tokens, actual_feed_tokens);
+      }
+    } else {
+      slice_infer.keep_history = (plan.keep_history != 0 || can_phase2_close) ? 1 : 0;
+      slice_infer.max_new_tokens = sopts.max_new_tokens;
+      run.prefill_only_chunk = false;
+      ret = rknn3_session_run(sess_, &slice_in, 1, &slice_infer);
+      if (ret == RKNN3_SUCCESS && !run.run_error) {
+        fed_tokens += sl.count;
+      }
+    }
+  }
 
   bool forced_close_dev = false;
-  if (run.device_sampling && run.thinking_budget_hit && !run.run_error &&
+  if (!aborted_mid_prefill && run.device_sampling && run.thinking_budget_hit && !run.run_error &&
       !(run.is_aborted && run.is_aborted()) &&
       !shutting_down_.load(std::memory_order_relaxed) &&
       !think_close_seq_.empty()) {
@@ -1889,6 +2207,7 @@ GenerateStats RknnEngine::generate(const PreparedRequest& prep, const EngineCall
     const int phase2_max = phase2_max_tokens_cap(rem_new, rem_ctx, req.parse_tools);
     if (phase2_max > 0) {
       parser.feed(think_close_text_);
+      run.raw_gen_text += think_close_text_;
       run.gen_token_ids.insert(run.gen_token_ids.end(), think_close_seq_.begin(), think_close_seq_.end());
       run.gen_tokens += close_len;
       run.in_thinking = false;
@@ -1920,8 +2239,32 @@ GenerateStats RknnEngine::generate(const PreparedRequest& prep, const EngineCall
   RKLLMRunState rstate{};
   const int total_gen = run.device_sampling ? run.gen_tokens : sampler_.total_generated();
   const bool stopped_cleanly =
-      (ret == RKNN3_SUCCESS || parser.stop_hit() || run.rep_guard_hit || run.thinking_budget_hit) && !run.run_error;
-  if (stopped_cleanly) {
+      !aborted_mid_prefill &&
+      (ret == RKNN3_SUCCESS || parser.stop_hit() || run.rep_guard_hit || run.thinking_budget_hit) &&
+      !run.run_error;
+  if (aborted_mid_prefill) {
+    stats.ret = -499;
+    stats.error = "client disconnected during prefill";
+    stats.kv_kind = plan.kind;
+    stats.reused_tokens = static_cast<int>(plan.reused_tokens);
+    stats.prefill_tokens = fed_tokens;
+    stats.prefill_ms = static_cast<double>(end_us - run.start_us) / 1000.0;
+    rknn3_session_clear_kvcache(sess_, RKNN3_KVCACHE_CLEAR_ALL, nullptr);
+    resident_valid_ = false;
+    resident_valid_atomic_.store(false, std::memory_order_release);
+    resident_tokens_.clear();
+    ckpt_hi_ = 0;
+    {
+      std::lock_guard<std::mutex> rlk(reasoning_mu_);
+      reasoning_cache_.clear();
+    }
+    {
+      std::lock_guard<std::mutex> tlk(tok_mu_);
+      tok_cache_text_.clear();
+      tok_cache_tokens_.clear();
+      tok_cache_bounds_.clear();
+    }
+  } else if (stopped_cleanly) {
     rknn3_session_query_state(sess_, &rstate);
     stats.ret = 0;
     stats.kv_kind = plan.kind;
@@ -1954,35 +2297,102 @@ GenerateStats RknnEngine::generate(const PreparedRequest& prep, const EngineCall
       const auto& gen_toks = run.device_sampling ? run.gen_token_ids : sampler_.generated_tokens();
       resident_tokens_.insert(resident_tokens_.end(), gen_toks.begin(), gen_toks.end());
       resident_valid_ = true;
-      if (prompt_tokens_ptr->size() > ckpt_hi_) {
-        ckpt_hi_ = prompt_tokens_ptr->size();
+      resident_valid_atomic_.store(true, std::memory_order_release);
+      if (resident_tokens_.size() > ckpt_hi_) {
+        ckpt_hi_ = resident_tokens_.size();
+      }
+      // Preserve exact NPU-generated token IDs in the incremental tokenizer cache
+      // so subsequent turns hitting `reasoning_cache_` never suffer BPE
+      // re-tokenization drift under non-greedy sampling (`temp > 0`).
+      if (!uses_chatml_ && inc_tok_verified_ && !inc_tok_delim_.empty() &&
+          !gen_toks.empty() && !run.rep_guard_hit) {
+        std::lock_guard<std::mutex> tlk(tok_mu_);
+        const std::vector<int32_t> delim_toks = tokenize_piece_locked(inc_tok_delim_, true);
+        if (delim_toks.size() == 1 && delim_toks[0] == gen_toks.back() &&
+            tok_cache_text_ == prep.effective_prompt &&
+            tok_cache_tokens_.size() == prompt_tokens_ptr->size()) {
+          tok_cache_text_ += run.raw_gen_text;
+          tok_cache_text_ += inc_tok_delim_;
+          tok_cache_tokens_.insert(tok_cache_tokens_.end(), gen_toks.begin(), gen_toks.end());
+          tok_cache_bounds_.emplace_back(tok_cache_text_.size(), tok_cache_tokens_.size());
+        }
+      }
+      if (plan.need_clear_all && !prep.applied_reasoning_entries.empty()) {
+        // Re-seed reasoning entries actually baked into the freshly resident prompt so
+        // clearing KV on a cold miss never drops overrides needed by subsequent turns.
+        std::lock_guard<std::mutex> rlk(reasoning_mu_);
+        reasoning_cache_.seed(prep.applied_reasoning_entries);
+      }
+      if (track_reasoning_replay && !run.in_thinking && !run.rep_guard_hit && !run.raw_gen_text.empty()) {
+        std::string vis_key = canonical_assistant_visible(gen_content_acc, gen_tool_calls_acc);
+        if (!vis_key.empty()) {
+          std::string full_body = uses_chatml_
+                                      ? (req.start_in_thinking
+                                             ? ("<think>\n" + run.raw_gen_text)
+                                             : ((!req.prefilled_prefix.empty() && req.enable_thinking)
+                                                    ? ("<think>\n</think>\n" + req.prefilled_prefix + run.raw_gen_text)
+                                                    : (req.prefilled_prefix + run.raw_gen_text)))
+                                      : (req.start_in_thinking
+                                             ? ("<think>" + run.raw_gen_text)
+                                             : ("</think>" + req.prefilled_prefix + run.raw_gen_text));
+          std::lock_guard<std::mutex> rlk(reasoning_mu_);
+          reasoning_cache_.record(req.turn_prefix_hash, std::move(vis_key), std::move(full_body), gen_toks.size());
+        }
       }
     } else {
       rknn3_session_clear_kvcache(sess_, RKNN3_KVCACHE_CLEAR_ALL, nullptr);
       resident_valid_ = false;
+      resident_valid_atomic_.store(false, std::memory_order_release);
       resident_tokens_.clear();
       ckpt_hi_ = 0;
+      {
+        std::lock_guard<std::mutex> rlk(reasoning_mu_);
+        reasoning_cache_.clear();
+      }
+      {
+        std::lock_guard<std::mutex> tlk(tok_mu_);
+        tok_cache_text_.clear();
+        tok_cache_tokens_.clear();
+        tok_cache_bounds_.clear();
+      }
     }
   } else {
     stats.ret = (ret != RKNN3_SUCCESS) ? ret : -1;
     stats.error = "rknn3_session_run failed ret=" + std::to_string(stats.ret);
     rknn3_session_clear_kvcache(sess_, RKNN3_KVCACHE_CLEAR_ALL, nullptr);
     resident_valid_ = false;
+    resident_valid_atomic_.store(false, std::memory_order_release);
     resident_tokens_.clear();
     ckpt_hi_ = 0;
+    {
+      std::lock_guard<std::mutex> rlk(reasoning_mu_);
+      reasoning_cache_.clear();
+    }
+    {
+      std::lock_guard<std::mutex> tlk(tok_mu_);
+      tok_cache_text_.clear();
+      tok_cache_tokens_.clear();
+      tok_cache_bounds_.clear();
+    }
   }
 
   std::fprintf(stderr,
-               "[req %d] kind=%s prompt=%d reused=%d feed=%d gen=%d think=%d forceclose=%d repguard=%d "
+               "[req %d] kind=%s prompt=%d lcp=%zu reused=%d feed=%d chunks=%zu gen=%d think=%d forceclose=%d repguard=%d "
                "finish=%s tok=%.1fms clr=%.1fms pf=%.1fms dc=%.1fms ret=%d (rstate pf=%llu dc=%llu total=%llu)\n",
-               req_id, kv_match_kind_str(plan.kind), stats.prompt_tokens, stats.reused_tokens,
-               stats.prefill_tokens, stats.completion_tokens, stats.thinking_tokens,
+               req_id, kv_match_kind_str(plan.kind), stats.prompt_tokens, plan.lcp_tokens, stats.reused_tokens,
+               stats.prefill_tokens, prefill_slices.size(), stats.completion_tokens, stats.thinking_tokens,
                stats.forced_answer_close ? 1 : 0, stats.guard_triggered ? 1 : 0,
                stats.finish_reason.c_str(),
                stats.tokenize_ms, stats.clear_kv_ms, stats.prefill_ms, stats.decode_ms, stats.ret,
                static_cast<unsigned long long>(rstate.n_prefill_tokens),
                static_cast<unsigned long long>(rstate.n_decode_tokens),
                static_cast<unsigned long long>(rstate.n_total_tokens));
+
+#if defined(__linux__) && defined(__GLIBC__)
+  if (actual_feed_tokens >= 4096) {
+    malloc_trim(0);
+  }
+#endif
 
   release_gate();
   return stats;

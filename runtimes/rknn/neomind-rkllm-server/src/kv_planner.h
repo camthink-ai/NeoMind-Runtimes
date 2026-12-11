@@ -19,6 +19,7 @@ enum class KvMatchKind {
 
 struct KvPlan {
   KvMatchKind kind = KvMatchKind::Cold;
+  size_t lcp_tokens = 0;
   size_t reused_tokens = 0;
   size_t feed_offset = 0;
   bool need_clear_all = true;
@@ -39,7 +40,10 @@ inline KvPlan plan_kv_prefix(
     bool cache_prompt,
     size_t ckpt_interval,
     size_t min_rewind_tokens = 0,
-    size_t direct_rewind_align = 0) {
+    size_t direct_rewind_align = 0,
+    size_t ckpt_start = 0,
+    size_t ckpt_count = 0,
+    bool ckpt_tail_overwrite = false) {
   KvPlan plan;
   if (prompt_tokens.empty()) {
     return plan;
@@ -68,6 +72,7 @@ inline KvPlan plan_kv_prefix(
   if (lcp >= prompt_tokens.size()) {
     lcp = prompt_tokens.size() - 1;
   }
+  plan.lcp_tokens = lcp;
   if (lcp == 0) {
     plan.kind = KvMatchKind::Cold;
     plan.need_clear_all = true;
@@ -87,10 +92,34 @@ inline KvPlan plan_kv_prefix(
     return plan;
   }
 
-  // Checkpoint rewind: truncate NPU KV to highest checkpoint <= min(lcp, ckpt_hi).
+  // Checkpoint rewind: truncate NPU KV to highest valid saved checkpoint <= min(lcp, ckpt_hi).
   if (ckpt_interval > 0) {
     size_t usable = std::min(lcp, ckpt_hi);
-    size_t keep = (usable / ckpt_interval) * ckpt_interval;
+    size_t keep = 0;
+    if (ckpt_tail_overwrite && ckpt_count > 0) {
+      const size_t fixed_slots = ckpt_count - 1;
+      const size_t tail_threshold = ckpt_start + ckpt_count * ckpt_interval;
+      if (ckpt_hi >= tail_threshold) {
+        size_t tail_pos = ckpt_start + ((ckpt_hi - ckpt_start) / ckpt_interval) * ckpt_interval;
+        if (tail_pos <= lcp) {
+          keep = tail_pos;
+        }
+      }
+      if (keep == 0 && fixed_slots > 0 && usable >= ckpt_start + ckpt_interval) {
+        size_t fixed_idx = std::min((usable - ckpt_start) / ckpt_interval, fixed_slots);
+        if (fixed_idx > 0) {
+          keep = ckpt_start + fixed_idx * ckpt_interval;
+        }
+      }
+    } else if (usable >= ckpt_start + ckpt_interval) {
+      size_t idx = (usable - ckpt_start) / ckpt_interval;
+      if (ckpt_count > 0 && idx > ckpt_count) {
+        idx = ckpt_count;
+      }
+      if (idx > 0) {
+        keep = ckpt_start + idx * ckpt_interval;
+      }
+    }
     size_t floor_tokens = std::max(ckpt_interval, min_rewind_tokens);
     if (keep >= floor_tokens && keep < prompt_tokens.size()) {
       plan.kind = KvMatchKind::Rewind;
@@ -131,6 +160,44 @@ inline const char* kv_match_kind_str(KvMatchKind k) {
     case KvMatchKind::Uncached: return "uncached";
   }
   return "unknown";
+}
+
+struct PrefillSlice {
+  int offset = 0;
+  int count = 0;
+  bool prefill_only = false;
+};
+
+inline std::vector<PrefillSlice> plan_prefill_chunks(
+    int total_feed,
+    int max_chunk_tokens,
+    int hw_align) {
+  std::vector<PrefillSlice> out;
+  if (total_feed <= 0) {
+    return out;
+  }
+  if (max_chunk_tokens <= 0 || total_feed <= max_chunk_tokens) {
+    out.push_back({0, total_feed, false});
+    return out;
+  }
+  int step = max_chunk_tokens;
+  if (hw_align > 1) {
+    step = (step / hw_align) * hw_align;
+    if (step < hw_align) {
+      step = hw_align;
+    }
+  }
+  if (total_feed <= step) {
+    out.push_back({0, total_feed, false});
+    return out;
+  }
+  int off = 0;
+  while (total_feed - off > step) {
+    out.push_back({off, step, true});
+    off += step;
+  }
+  out.push_back({off, total_feed - off, false});
+  return out;
 }
 
 }  // namespace neomind_rkllm

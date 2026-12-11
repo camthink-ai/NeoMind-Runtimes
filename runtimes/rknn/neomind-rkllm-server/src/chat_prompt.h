@@ -6,6 +6,7 @@
 #include <cstdint>
 #include <nlohmann/json.hpp>
 #include <string>
+#include <unordered_map>
 #include <vector>
 
 namespace neomind_rkllm {
@@ -19,6 +20,7 @@ struct SparkPromptOptions {
   std::string image_placeholder = "<image>";
   bool json_mode = false;
   std::string json_schema_hint;
+  const std::unordered_map<size_t, std::string>* assistant_body_overrides = nullptr;
 };
 
 struct SparkPromptResult {

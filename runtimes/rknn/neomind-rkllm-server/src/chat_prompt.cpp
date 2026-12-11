@@ -220,14 +220,9 @@ std::string format_tools_section(const nlohmann::json& tools, const SparkPromptO
     return "";
   }
   out += "\n</tools>";
-  if (opts.require_tool) {
-    if (!opts.forced_tool_name.empty()) {
-      out += "\nYou must respond by calling the function `" + opts.forced_tool_name +
-             "` now. Do not answer in plain text.";
-    } else {
-      out += "\nYou must respond by calling one of the functions above now. Do not answer in plain text.";
-    }
-  }
+  // Note: tool_choice=required / named tool forcing is applied solely via assistant tail
+  // prefilling (<tool_call>...) in format_spark_prompt / format_chatml_prompt so the
+  // system+tools KV prefix stays byte-identical across auto and required tool rounds.
   return out;
 }
 
@@ -320,6 +315,13 @@ SparkPromptResult format_spark_prompt(
     if (is_system_role(role)) {
       turns.push_back({kRoleSys, "\n" + content});
     } else if (role == "assistant") {
+      if (opts.assistant_body_overrides) {
+        auto oit = opts.assistant_body_overrides->find(i);
+        if (oit != opts.assistant_body_overrides->end()) {
+          turns.push_back({kRoleBot, oit->second});
+          continue;
+        }
+      }
       std::string rc;
       if (m.contains("reasoning_content") && m["reasoning_content"].is_string()) {
         rc = m["reasoning_content"].get<std::string>();
@@ -447,6 +449,14 @@ SparkPromptResult format_chatml_prompt(
       prompt += "<|im_start|>system\n" + content + "<|im_end|>\n";
       ended_with_assistant = false;
     } else if (role == "assistant") {
+      if (opts.assistant_body_overrides) {
+        auto oit = opts.assistant_body_overrides->find(i);
+        if (oit != opts.assistant_body_overrides->end()) {
+          prompt += "<|im_start|>assistant\n" + oit->second + "<|im_end|>\n";
+          ended_with_assistant = true;
+          continue;
+        }
+      }
       std::string rc;
       if (m.contains("reasoning_content") && m["reasoning_content"].is_string()) {
         rc = m["reasoning_content"].get<std::string>();
@@ -632,29 +642,51 @@ void resize_rgb_bilinear(
   }
   const float sx_scale = static_cast<float>(sw) / static_cast<float>(dw);
   const float sy_scale = static_cast<float>(sh) / static_cast<float>(dh);
+  const float max_sx = static_cast<float>(sw - 1);
+  const float max_sy = static_cast<float>(sh - 1);
+
+  std::vector<int> x0_tbl(static_cast<size_t>(dw));
+  std::vector<int> x1_tbl(static_cast<size_t>(dw));
+  std::vector<int> wx_tbl(static_cast<size_t>(dw));
+  for (int dx = 0; dx < dw; ++dx) {
+    float fx = (static_cast<float>(dx) + 0.5f) * sx_scale - 0.5f;
+    fx = std::clamp(fx, 0.0f, max_sx);
+    int x0 = static_cast<int>(fx);
+    int x1 = (x0 + 1 < sw) ? (x0 + 1) : (sw - 1);
+    int wx = static_cast<int>((fx - static_cast<float>(x0)) * 2048.0f + 0.5f);
+    x0_tbl[static_cast<size_t>(dx)] = x0 * 3;
+    x1_tbl[static_cast<size_t>(dx)] = x1 * 3;
+    wx_tbl[static_cast<size_t>(dx)] = std::clamp(wx, 0, 2048);
+  }
+
+  const size_t src_row_stride = static_cast<size_t>(sw) * 3u;
   for (int dy = 0; dy < dh; ++dy) {
     float fy = (static_cast<float>(dy) + 0.5f) * sy_scale - 0.5f;
-    fy = std::clamp(fy, 0.0f, static_cast<float>(sh - 1));
-    int y0 = static_cast<int>(std::floor(fy));
-    int y1 = std::min(y0 + 1, sh - 1);
-    float wy = fy - static_cast<float>(y0);
-    for (int dx = 0; dx < dw; ++dx) {
-      float fx = (static_cast<float>(dx) + 0.5f) * sx_scale - 0.5f;
-      fx = std::clamp(fx, 0.0f, static_cast<float>(sw - 1));
-      int x0 = static_cast<int>(std::floor(fx));
-      int x1 = std::min(x0 + 1, sw - 1);
-      float wx = fx - static_cast<float>(x0);
+    fy = std::clamp(fy, 0.0f, max_sy);
+    int y0 = static_cast<int>(fy);
+    int y1 = (y0 + 1 < sh) ? (y0 + 1) : (sh - 1);
+    int wy = std::clamp(static_cast<int>((fy - static_cast<float>(y0)) * 2048.0f + 0.5f), 0, 2048);
+    int inv_wy = 2048 - wy;
 
-      const uint8_t* p00 = src + (static_cast<size_t>(y0) * sw + x0) * 3u;
-      const uint8_t* p01 = src + (static_cast<size_t>(y0) * sw + x1) * 3u;
-      const uint8_t* p10 = src + (static_cast<size_t>(y1) * sw + x0) * 3u;
-      const uint8_t* p11 = src + (static_cast<size_t>(y1) * sw + x1) * 3u;
-      uint8_t* out = dst + (static_cast<size_t>(dy) * dw + dx) * 3u;
+    const uint8_t* row0 = src + static_cast<size_t>(y0) * src_row_stride;
+    const uint8_t* row1 = src + static_cast<size_t>(y1) * src_row_stride;
+    uint8_t* out_row = dst + static_cast<size_t>(dy) * static_cast<size_t>(dw) * 3u;
+
+    for (int dx = 0; dx < dw; ++dx) {
+      const int x0_off = x0_tbl[static_cast<size_t>(dx)];
+      const int x1_off = x1_tbl[static_cast<size_t>(dx)];
+      const int wx = wx_tbl[static_cast<size_t>(dx)];
+      const int inv_wx = 2048 - wx;
+      const uint8_t* p00 = row0 + x0_off;
+      const uint8_t* p01 = row0 + x1_off;
+      const uint8_t* p10 = row1 + x0_off;
+      const uint8_t* p11 = row1 + x1_off;
+      uint8_t* out = out_row + static_cast<size_t>(dx) * 3u;
       for (int c = 0; c < 3; ++c) {
-        float top = p00[c] * (1.0f - wx) + p01[c] * wx;
-        float bot = p10[c] * (1.0f - wx) + p11[c] * wx;
-        float val = top * (1.0f - wy) + bot * wy;
-        out[c] = static_cast<uint8_t>(std::clamp(std::lround(val), 0l, 255l));
+        const int top = static_cast<int>(p00[c]) * inv_wx + static_cast<int>(p01[c]) * wx;
+        const int bot = static_cast<int>(p10[c]) * inv_wx + static_cast<int>(p11[c]) * wx;
+        const int val = (top * inv_wy + bot * wy + (1 << 21)) >> 22;
+        out[c] = static_cast<uint8_t>(std::clamp(val, 0, 255));
       }
     }
   }

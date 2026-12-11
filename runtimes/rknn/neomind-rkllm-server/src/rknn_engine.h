@@ -9,13 +9,17 @@
 #include <deque>
 #include <functional>
 #include <mutex>
+#include <nlohmann/json.hpp>
 #include <string>
+#include <unordered_map>
+#include <utility>
 #include <vector>
 
 #include "Tokenizer.h"
 #include "config.h"
 #include "float16.h"
 #include "kv_planner.h"
+#include "reasoning_cache.h"
 #include "rknn3_api.h"
 #include "sampler.h"
 #include "stream_parser.h"
@@ -60,6 +64,8 @@ struct GenerateRequest {
   float freq_penalty = 0.0f;
   float pres_penalty = 0.0f;
   uint64_t seed = 0;
+  uint64_t turn_prefix_hash = 0;
+  std::vector<ReasoningTurnEntry> applied_reasoning_entries;
   std::vector<std::string> stops;
 };
 
@@ -94,11 +100,15 @@ struct PreparedRequest {
   std::vector<int32_t> prompt_tokens;
   std::vector<PreparedImage> images;
   double tokenize_ms = 0.0;
+  int overflow_prompt_tokens = 0;
+  int overflow_max_ctx = 0;
+  std::vector<ReasoningTurnEntry> applied_reasoning_entries;
 };
 
 struct EngineCallbacks {
   StreamCallbacks stream;
   std::function<void()> on_start;
+  std::function<void(int fed_tokens, int total_tokens)> on_prefill_progress;
   std::function<bool()> is_aborted;
 };
 
@@ -130,6 +140,14 @@ class RknnEngine {
 
   std::vector<int32_t> tokenize_for_api(const std::string& text, bool add_special) const;
   std::string detokenize_for_api(std::vector<int32_t> tokens) const;
+  std::unordered_map<size_t, std::string> build_reasoning_overrides(
+      bool enable_thinking,
+      const std::string& effort,
+      bool json_mode,
+      const std::string& json_schema,
+      const nlohmann::json& tools,
+      const nlohmann::json& messages,
+      std::vector<ReasoningTurnEntry>* matched_entries = nullptr) const;
 
   int prepare_request(const GenerateRequest& req, PreparedRequest& out, std::string& err) const;
   GenerateStats generate(const PreparedRequest& prep, const EngineCallbacks& cb);
@@ -197,6 +215,7 @@ class RknnEngine {
   int embedding_dim_ = 0;
   int think_close_id_ = -1;
   int effective_ckpt_interval_ = 0;
+  size_t effective_ckpt_count_ = 0;
   size_t direct_rewind_align_ = 0;
   std::vector<int32_t> think_close_seq_;
   std::string think_close_text_;
@@ -234,13 +253,22 @@ class RknnEngine {
   std::atomic<int> queue_depth_{0};
   std::atomic<bool> shutting_down_{false};
   mutable std::mutex tok_mu_;
+  bool inc_tok_verified_ = false;
+  bool inc_tok_strip_first_bos_ = false;
+  std::string inc_tok_delim_;
+  mutable std::string tok_cache_text_;
+  mutable std::vector<int32_t> tok_cache_tokens_;
+  mutable std::vector<std::pair<size_t, size_t>> tok_cache_bounds_;
   TokenSampler sampler_;
 
   // Resident NPU KV cache state (guarded by NPU gate).
   std::vector<int32_t> resident_tokens_;
   size_t ckpt_hi_ = 0;
   bool resident_valid_ = false;
+  std::atomic<bool> resident_valid_atomic_{false};
   int req_seq_ = 0;
+  ActiveReasoningCache reasoning_cache_;
+  mutable std::mutex reasoning_mu_;
 
   // Per-request active callback state.
   struct ActiveRun {
@@ -251,6 +279,7 @@ class RknnEngine {
     int64_t start_us = 0;
     int64_t first_token_us = 0;
     bool first_token_seen = false;
+    bool prefill_only_chunk = false;
     bool stop_requested = false;
     bool run_error = false;
     uint32_t abort_poll_tick = 0;
@@ -264,6 +293,7 @@ class RknnEngine {
     bool rep_guard_hit = false;
     size_t channel_start_idx = 0;
     std::vector<int32_t> gen_token_ids;
+    std::string raw_gen_text;
   };
   ActiveRun* active_ = nullptr;
 };

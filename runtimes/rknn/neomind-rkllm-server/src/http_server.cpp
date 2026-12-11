@@ -4,6 +4,7 @@
 #include "http_server.h"
 
 #include <arpa/inet.h>
+#include <cctype>
 #include <cerrno>
 #include <chrono>
 #include <cstdio>
@@ -18,6 +19,7 @@
 #include <unistd.h>
 
 #include "chat_prompt.h"
+#include "reasoning_cache.h"
 
 namespace neomind_rkllm {
 
@@ -326,10 +328,19 @@ std::string gen_chat_id() {
 bool is_socket_disconnected(int fd) {
   struct pollfd pfd {};
   pfd.fd = fd;
-  pfd.events = POLLHUP | POLLERR | POLLRDHUP;
+  pfd.events = POLLHUP | POLLERR | POLLRDHUP | POLLIN;
   int r = poll(&pfd, 1, 0);
-  if (r > 0 && (pfd.revents & (POLLHUP | POLLERR | POLLRDHUP))) {
-    return true;
+  if (r > 0) {
+    if (pfd.revents & (POLLHUP | POLLERR | POLLRDHUP)) {
+      return true;
+    }
+    if (pfd.revents & POLLIN) {
+      char b = 0;
+      ssize_t n = recv(fd, &b, 1, MSG_PEEK | MSG_DONTWAIT);
+      if (n == 0 || (n < 0 && errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR)) {
+        return true;
+      }
+    }
   }
   return false;
 }
@@ -536,6 +547,7 @@ void HttpServer::handle_client(int client_fd) {
       const bool supports_thinking = engine_.has_think_tags() || !engine_.uses_chatml();
       nlohmann::json props = {
           {"version", kServerVersion},
+          {"runtime", "rknn3"},
           {"build_info", std::string("neomind-rkllm-server ") + kServerVersion + " (rknn3)"},
           {"default_generation_settings",
            {
@@ -678,8 +690,16 @@ void HttpServer::handle_client(int client_fd) {
     }
     if (j.contains("reasoning_effort") && j["reasoning_effort"].is_string()) {
       std::string e = j["reasoning_effort"].get<std::string>();
-      if (e == "none" || e == "minimal") popts.enable_thinking = false;
-      else if (e == "low" || e == "high") popts.reasoning_effort = e;
+      for (char& ch : e) {
+        ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
+      }
+      if (e == "none" || e == "minimal") {
+        popts.enable_thinking = false;
+      } else if (e == "low" || e == "medium") {
+        popts.reasoning_effort = "low";
+      } else if (e == "high" || e == "xhigh" || e == "max") {
+        popts.reasoning_effort = "high";
+      }
     }
     nlohmann::json extra = (j.contains("extra_body") && j["extra_body"].is_object())
                                ? j["extra_body"]
@@ -752,8 +772,25 @@ void HttpServer::handle_client(int client_fd) {
       }
     }
 
+    bool cache_prompt = true;
+    if (j.contains("cache_prompt") && j["cache_prompt"].is_boolean()) {
+      cache_prompt = j["cache_prompt"].get<bool>();
+    } else if (extra.contains("cache_prompt") && extra["cache_prompt"].is_boolean()) {
+      cache_prompt = extra["cache_prompt"].get<bool>();
+    }
+
     popts.image_placeholder = cfg_.vision_start;
     nlohmann::json tools = j.contains("tools") ? j["tools"] : nlohmann::json::array();
+    std::unordered_map<size_t, std::string> reasoning_overrides;
+    std::vector<ReasoningTurnEntry> applied_reasoning_entries;
+    if (cache_prompt) {
+      reasoning_overrides = engine_.build_reasoning_overrides(
+          popts.enable_thinking, popts.reasoning_effort, popts.json_mode, popts.json_schema_hint, tools,
+          j["messages"], &applied_reasoning_entries);
+      if (!reasoning_overrides.empty()) {
+        popts.assistant_body_overrides = &reasoning_overrides;
+      }
+    }
     SparkPromptResult formatted = engine_.uses_chatml()
                                       ? format_chatml_prompt(j["messages"], tools, popts)
                                       : format_spark_prompt(j["messages"], tools, popts);
@@ -786,6 +823,7 @@ void HttpServer::handle_client(int client_fd) {
     GenerateRequest greq;
     greq.prompt_text = std::move(formatted.text);
     greq.images = std::move(formatted.images);
+    greq.applied_reasoning_entries = std::move(applied_reasoning_entries);
     greq.enable_thinking = popts.enable_thinking;
     greq.parse_tools = formatted.parse_tools;
     greq.start_in_thinking = formatted.start_in_thinking;
@@ -814,12 +852,10 @@ void HttpServer::handle_client(int client_fd) {
     add_stops(j);
     add_stops(extra);
 
-    greq.cache_prompt = true;
-    if (j.contains("cache_prompt") && j["cache_prompt"].is_boolean()) {
-      greq.cache_prompt = j["cache_prompt"].get<bool>();
-    } else if (extra.contains("cache_prompt") && extra["cache_prompt"].is_boolean()) {
-      greq.cache_prompt = extra["cache_prompt"].get<bool>();
-    }
+    greq.cache_prompt = cache_prompt;
+    greq.turn_prefix_hash = hash_reasoning_prefix(
+        engine_.uses_chatml(), popts.enable_thinking, popts.reasoning_effort, popts.json_mode,
+        popts.json_schema_hint, tools, j["messages"], j["messages"].size());
 
     greq.temperature = cfg_.default_temp;
     greq.top_p = cfg_.default_top_p;
@@ -864,8 +900,20 @@ void HttpServer::handle_client(int client_fd) {
     PreparedRequest prepared;
     std::string prep_err;
     if (engine_.prepare_request(greq, prepared, prep_err) != 0) {
-      send_error_response(client_fd, 400, "Bad Request", "invalid_request_error",
-                          prep_err, reply_keep_alive);
+      if (prepared.overflow_max_ctx > 0) {
+        send_json_response(
+            client_fd, 400, "Bad Request",
+            {{"error",
+              {{"message", prep_err},
+               {"type", "exceed_context_size_error"},
+               {"code", 400},
+               {"n_prompt_tokens", prepared.overflow_prompt_tokens},
+               {"n_ctx", prepared.overflow_max_ctx}}}},
+            reply_keep_alive);
+      } else {
+        send_error_response(client_fd, 400, "Bad Request", "invalid_request_error",
+                            prep_err, reply_keep_alive);
+      }
       if (!reply_keep_alive) return;
       continue;
     }
@@ -971,6 +1019,14 @@ void HttpServer::handle_client(int client_fd) {
           {"choices", {{{"index", 0}, {"delta", {{"role", "assistant"}, {"content", ""}}}, {"finish_reason", nullptr}}}},
       });
     };
+    cb.on_prefill_progress = [&](int fed, int total) {
+      if (send_broken.load()) return;
+      char comment[64];
+      int n = std::snprintf(comment, sizeof(comment), ": prefill %d/%d\n\n", fed, total);
+      if (n > 0 && !send_chunk(client_fd, std::string(comment, static_cast<size_t>(n)))) {
+        send_broken.store(true);
+      }
+    };
     cb.stream.on_reasoning = [&](const std::string& s) {
       emit_sse({
           {"id", cid},
@@ -1015,7 +1071,7 @@ void HttpServer::handle_client(int client_fd) {
       }
       return;
     }
-    if (!send_broken.load()) {
+    if (!send_broken.load() && st.ret != -499) {
       if (st.ret != 0) {
         emit_sse({{"error", {{"message", st.error}, {"type", "server_error"}, {"code", 500}}}});
       } else {

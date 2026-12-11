@@ -59,7 +59,11 @@ target_include_directories(neomind_rkllm_core PUBLIC
   ${CMAKE_CURRENT_SOURCE_DIR}/src
   ${JSON_INCLUDE_DIR}
 )
-target_compile_options(neomind_rkllm_core PRIVATE -O3 -Wall -Wextra)
+target_compile_options(neomind_rkllm_core PRIVATE
+  -O3 -Wall -Wextra
+  $<$<AND:$<PLATFORM_ID:Linux>,$<STREQUAL:${CMAKE_SYSTEM_PROCESSOR},aarch64>>:-mtune=cortex-a73.cortex-a53>
+  $<$<AND:$<PLATFORM_ID:Linux>,$<STREQUAL:${CMAKE_SYSTEM_PROCESSOR},arm64>>:-mtune=cortex-a73.cortex-a53>
+)
 
 if(BUILD_SERVER)
   if(NOT RKNN3_INCLUDE_DIR OR NOT RKNN3_API_LIB OR NOT RKNN3_CP_LIB OR NOT TOKENIZER_INCLUDE_DIR OR NOT TOKENIZER_LIB OR NOT STB_INCLUDE_DIR)
@@ -87,7 +91,11 @@ if(BUILD_SERVER)
     pthread
     dl
   )
-  target_compile_options(neomind-rkllm-server PRIVATE -O3 -Wall -Wextra)
+  target_compile_options(neomind-rkllm-server PRIVATE
+    -O3 -Wall -Wextra
+    $<$<AND:$<PLATFORM_ID:Linux>,$<STREQUAL:${CMAKE_SYSTEM_PROCESSOR},aarch64>>:-mtune=cortex-a73.cortex-a53>
+    $<$<AND:$<PLATFORM_ID:Linux>,$<STREQUAL:${CMAKE_SYSTEM_PROCESSOR},arm64>>:-mtune=cortex-a73.cortex-a53>
+  )
   set_target_properties(neomind-rkllm-server PROPERTIES
     BUILD_WITH_INSTALL_RPATH TRUE
     INSTALL_RPATH "$ORIGIN/lib:/userdata/v120/api:/usr/lib"

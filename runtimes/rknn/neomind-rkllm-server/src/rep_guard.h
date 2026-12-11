@@ -13,7 +13,10 @@ namespace neomind_rkllm {
 
 // Lightweight tail repetition-loop detector for device-side sampling mode.
 // Operates strictly on generated token IDs inside cb_result without reading logits.
-inline bool detect_rep_loop(const std::vector<int32_t>& tokens, size_t start_idx) {
+inline bool detect_rep_loop(
+    const std::vector<int32_t>& tokens,
+    size_t start_idx,
+    bool check_diversity = true) {
   const size_t len = (tokens.size() > start_idx) ? (tokens.size() - start_idx) : 0;
   if (len < 16) {
     return false;
@@ -21,6 +24,10 @@ inline bool detect_rep_loop(const std::vector<int32_t>& tokens, size_t start_idx
   const size_t n = tokens.size();
   // 1) Exact periodic tail check: periods 1..48 (strict min_reps) + long periods 49..160 (3x)
   for (int period = 1; period <= 160; ++period) {
+    const size_t p = static_cast<size_t>(period);
+    if (p >= len || tokens[n - 1] != tokens[n - 1 - p]) {
+      continue;
+    }
     const int min_reps = (period == 1)    ? 16
                          : (period <= 4)  ? 8
                          : (period <= 16) ? 5
@@ -56,7 +63,7 @@ inline bool detect_rep_loop(const std::vector<int32_t>& tokens, size_t start_idx
   constexpr size_t kNgram = 8;
   constexpr size_t kNumHashes = kWindow - kNgram + 1;  // 249
   constexpr size_t kMaxDistinctForLoop = 124;          // <=50% unique 8-grams (>=50% duplication)
-  if (len >= kMinLenForDiversity) {
+  if (check_diversity && len >= kMinLenForDiversity) {
     const size_t win_start = n - kWindow;
     std::array<uint64_t, kNumHashes> hashes{};
     for (size_t off = 0; off < kNumHashes; ++off) {

@@ -16,6 +16,7 @@
   } while (0)
 
 #include "kv_planner.h"
+#include "reasoning_cache.h"
 #include "rep_guard.h"
 #include "sampler.h"
 #include "chat_prompt.h"
@@ -192,6 +193,134 @@ static void test_kv_planner() {
   TEST_ASSERT(p_direct_on.keep_n_tokens == 4192);
   TEST_ASSERT(p_direct_on.keep_n_tokens % 32 == 0);
   TEST_ASSERT(p_direct_on.need_keep_n && !p_direct_on.need_clear_all);
+
+  // 7. Rolling checkpoint tail overwrite (ckpt_count=2, interval=2048: 1 fixed @2048 + 1 rolling tail)
+  std::vector<int32_t> long_resident(9000);
+  for (size_t i = 0; i < long_resident.size(); ++i) long_resident[i] = static_cast<int32_t>(i + 1);
+  // Rolling tail slot holds 8192, fixed slot holds 2048; intermediate 4096/6144 were overwritten.
+  std::vector<int32_t> div_at_5000(long_resident.begin(), long_resident.begin() + 5000);
+  div_at_5000.push_back(99999);
+  KvPlan p_tail_ov_fallback = plan_kv_prefix(
+      long_resident, true, 8500, div_at_5000, true, true, 2048, 0, 0, 0, 2, true);
+  TEST_ASSERT(p_tail_ov_fallback.kind == KvMatchKind::Rewind);
+  TEST_ASSERT(p_tail_ov_fallback.reused_tokens == 2048);
+  TEST_ASSERT(p_tail_ov_fallback.keep_n_tokens == 2048);
+
+  // When lcp >= rolling tail slot (8192 <= 8300), rewind uses rolling tail slot 8192.
+  std::vector<int32_t> div_at_8300(long_resident.begin(), long_resident.begin() + 8300);
+  div_at_8300.push_back(88888);
+  KvPlan p_tail_ov_hit = plan_kv_prefix(
+      long_resident, true, 8500, div_at_8300, true, true, 2048, 0, 0, 0, 2, true);
+  TEST_ASSERT(p_tail_ov_hit.kind == KvMatchKind::Rewind);
+  TEST_ASSERT(p_tail_ov_hit.reused_tokens == 8192);
+  TEST_ASSERT(p_tail_ov_hit.keep_n_tokens == 8192);
+}
+
+static void test_reasoning_cache_and_prompt_overrides() {
+  ActiveReasoningCache cache;
+  const nlohmann::json tools = nlohmann::json::array();
+  const nlohmann::json msgs_t1 = {
+      {{"role", "system"}, {"content", "Monitor sensors."}},
+      {{"role", "user"}, {"content", "Check s1"}},
+  };
+  const uint64_t h1 = hash_reasoning_prefix(false, true, "low", false, "", tools, msgs_t1, msgs_t1.size());
+  const std::string vis1 = canonical_assistant_visible("s1 is OK.", nlohmann::json::array());
+  cache.record(h1, vis1, "<think>checking s1 internals</think>s1 is OK.", 40);
+
+  // Turn 2: client strips reasoning_content -> override restores exact raw_body
+  const nlohmann::json msgs_t2 = {
+      {{"role", "system"}, {"content", "Monitor sensors."}},
+      {{"role", "user"}, {"content", "Check s1"}},
+      {{"role", "assistant"}, {"content", "s1 is OK."}},
+      {{"role", "user"}, {"content", "Check s2"}},
+  };
+  auto ov2 = cache.build_overrides(false, true, "low", false, "", tools, msgs_t2, 4096);
+  TEST_ASSERT(ov2.size() == 1);
+  TEST_ASSERT(ov2.at(2) == "<think>checking s1 internals</think>s1 is OK.");
+
+  // Prompt formatted with override reproduces full thinking block cleanly
+  SparkPromptOptions popts;
+  popts.enable_thinking = true;
+  popts.reasoning_effort = "low";
+  popts.assistant_body_overrides = &ov2;
+  SparkPromptResult p2 = format_spark_prompt(msgs_t2, tools, popts);
+  TEST_ASSERT(p2.ok);
+  TEST_ASSERT(p2.text.find("<|Bot|><think>checking s1 internals</think>s1 is OK.") != std::string::npos);
+
+  // Effort change or prefix change must NOT match
+  auto ov_effort = cache.build_overrides(false, true, "high", false, "", tools, msgs_t2, 4096);
+  TEST_ASSERT(ov_effort.empty());
+
+  // Spark (!uses_chatml) embeds enable_thinking in default_system so toggling it invalidates the prefix.
+  auto ov_spark_no_think = cache.build_overrides(false, false, "low", false, "", tools, msgs_t2, 4096);
+  TEST_ASSERT(ov_spark_no_think.empty());
+
+  // ChatML keeps prefix [0, i) identical regardless of enable_thinking, so flipping thinking on
+  // follow-up turns still hits cached <think> blocks.
+  const uint64_t h_chatml =
+      hash_reasoning_prefix(true, true, "low", false, "", tools, msgs_t1, msgs_t1.size());
+  cache.record(h_chatml, vis1, "<think>\nchecking chatml\n</think>\ns1 is OK.", 40);
+  auto ov_chatml_off = cache.build_overrides(true, false, "low", false, "", tools, msgs_t2, 4096);
+  TEST_ASSERT(ov_chatml_off.size() == 1);
+  TEST_ASSERT(ov_chatml_off.at(2) == "<think>\nchecking chatml\n</think>\ns1 is OK.");
+
+  // Record Turn 2 with tool_call (content=null vs content="" + unsorted args parity)
+  const uint64_t h2 = hash_reasoning_prefix(false, true, "low", false, "", tools, msgs_t2, msgs_t2.size());
+  const nlohmann::json tc_out = {{{"function", {{"name", "shell"}, {"arguments", "{\"b\":2,\"a\":1}"}}}}};
+  const std::string vis2 = canonical_assistant_visible("", tc_out);
+  cache.record(h2, vis2, "<think>run shell</think><tool_call>shell<arg_key>a</arg_key><arg_value>1</arg_value><arg_key>b</arg_key><arg_value>2</arg_value></tool_call>", 50);
+
+  nlohmann::json msgs_t3 = msgs_t2;
+  nlohmann::json asst_tc;
+  asst_tc["role"] = "assistant";
+  asst_tc["content"] = nullptr;
+  asst_tc["tool_calls"] = {{
+      {"id", "c1"},
+      {"type", "function"},
+      {"function", {{"name", "shell"}, {"arguments", "{\"a\": 1, \"b\": 2}"}}},
+  }};
+  msgs_t3.push_back(std::move(asst_tc));
+  msgs_t3.push_back(nlohmann::json({{"role", "tool"}, {"content", "done"}}));
+  msgs_t3.push_back(nlohmann::json({{"role", "user"}, {"content", "Summarize"}}));
+
+  // Both Turn 1 (idx=2) and Turn 2 tool call (idx=4) resolve without reasoning_content
+  auto ov3 = cache.build_overrides(false, true, "low", false, "", tools, msgs_t3, 4096);
+  TEST_ASSERT(ov3.size() == 2);
+  TEST_ASSERT(ov3.count(2) == 1 && ov3.count(4) == 1);
+
+  // Client-supplied reasoning_content on idx=2 stays untouched
+  nlohmann::json msgs_client_rc = msgs_t3;
+  msgs_client_rc[2]["reasoning_content"] = "client-provided";
+  auto ov_client = cache.build_overrides(false, true, "low", false, "", tools, msgs_client_rc, 4096);
+  TEST_ASSERT(ov_client.count(2) == 0 && ov_client.count(4) == 1);
+
+  // Context budget ceiling disables injection cleanly
+  auto ov_capped = cache.build_overrides(false, true, "low", false, "", tools, msgs_t3, 60);
+  TEST_ASSERT(ov_capped.empty());
+
+  // Leading/trailing ASCII whitespace in client content still matches trimmed server visible key
+  TEST_ASSERT(canonical_assistant_visible("hello\n\n", nlohmann::json::array()) ==
+              canonical_assistant_visible("  hello ", nlohmann::json::array()));
+
+  // Capturing matched_entries + re-seeding after cold clear preserves multi-turn hits
+  std::vector<neomind_rkllm::ReasoningTurnEntry> matched;
+  auto ov_matched = cache.build_overrides(false, true, "low", false, "", tools, msgs_t3, 4096, &matched);
+  TEST_ASSERT(ov_matched.size() == 2);
+  TEST_ASSERT(matched.size() == 2);
+  cache.clear();
+  TEST_ASSERT(cache.size() == 0);
+  cache.seed(matched);
+  TEST_ASSERT(cache.size() == 2);
+  auto ov_after_seed = cache.build_overrides(false, true, "low", false, "", tools, msgs_t3, 4096);
+  TEST_ASSERT(ov_after_seed == ov_matched);
+
+  std::vector<neomind_rkllm::ReasoningTurnEntry> matched_overflow;
+  auto ov_over = cache.build_overrides(false, true, "low", false, "", tools, msgs_t3, 60, &matched_overflow);
+  TEST_ASSERT(ov_over.empty());
+  TEST_ASSERT(matched_overflow.empty());
+
+  cache.clear();
+  TEST_ASSERT(cache.size() == 0);
 }
 
 static void test_sampler_large_vocab_paths() {
@@ -265,6 +394,24 @@ static void test_chatml_prompt_and_image_helpers() {
   resize_rgb_bilinear(src, 2, 2, dst, 4, 4);
   TEST_ASSERT(dst[0] == 0 && dst[1] == 10 && dst[2] == 20);
   TEST_ASSERT(dst[(4 * 4 - 1) * 3 + 0] == 100);
+  TEST_ASSERT(dst[(4 * 4 - 1) * 3 + 1] == 110);
+  TEST_ASSERT(dst[(4 * 4 - 1) * 3 + 2] == 120);
+  TEST_ASSERT(dst[(0 * 4 + 1) * 3 + 0] >= 24 && dst[(0 * 4 + 1) * 3 + 0] <= 26);
+  TEST_ASSERT(dst[(0 * 4 + 2) * 3 + 0] >= 74 && dst[(0 * 4 + 2) * 3 + 0] <= 76);
+
+  uint8_t solid_src[3 * 3 * 3];
+  for (size_t k = 0; k < 9; ++k) {
+    solid_src[k * 3 + 0] = 42;
+    solid_src[k * 3 + 1] = 128;
+    solid_src[k * 3 + 2] = 213;
+  }
+  uint8_t solid_dst[5 * 7 * 3]{};
+  resize_rgb_bilinear(solid_src, 3, 3, solid_dst, 5, 7);
+  for (size_t k = 0; k < 35; ++k) {
+    TEST_ASSERT(solid_dst[k * 3 + 0] == 42);
+    TEST_ASSERT(solid_dst[k * 3 + 1] == 128);
+    TEST_ASSERT(solid_dst[k * 3 + 2] == 213);
+  }
 }
 
 static void test_llama_multimodal_variants_and_json_mode() {
@@ -428,6 +575,15 @@ static void test_detect_rep_loop() {
   p24.push_back(555);
   p24.push_back(556);
   TEST_ASSERT(!detect_rep_loop(p24, p24.size() - 2));
+
+  // Throttled check_diversity=false skips 8-gram check on drifting loop, while true catches it
+  std::vector<int32_t> drift;
+  for (int r = 0; r < 14; ++r) {
+    for (int i = 0; i < 23; ++i) drift.push_back(500 + i);
+    drift.push_back(9000 + r);
+  }
+  TEST_ASSERT(!detect_rep_loop(drift, 0, false));
+  TEST_ASSERT(detect_rep_loop(drift, 0, true));
 }
 
 void test_require_tool_prefilled_prefix_and_parser() {
@@ -467,6 +623,18 @@ void test_require_tool_prefilled_prefix_and_parser() {
   auto res_spark_named = format_spark_prompt(msgs, tools, opt_named);
   TEST_ASSERT(res_spark_named.prefilled_prefix == "<tool_call>shell");
 
+  // 2b) require_tool=false vs require_tool=true keeps system+tools prefix byte-identical
+  SparkPromptOptions opt_auto = opt_req;
+  opt_auto.tool_choice = "auto";
+  opt_auto.require_tool = false;
+  auto res_spark_auto = format_spark_prompt(msgs, tools, opt_auto);
+  const std::string bot_marker = "<\xEF\xBD\x9Cstart\xE2\x96\x81of\xE2\x96\x81sentence\xEF\xBD\x9C><|Bot|>";
+  const size_t pos_auto = res_spark_auto.text.rfind(bot_marker);
+  const size_t pos_req = res_spark.text.rfind(bot_marker);
+  TEST_ASSERT(pos_auto != std::string::npos && pos_auto == pos_req);
+  TEST_ASSERT(res_spark_auto.text.substr(0, pos_auto + bot_marker.size()) ==
+              res_spark.text.substr(0, pos_req + bot_marker.size()));
+
   std::vector<ParsedToolCall> parsed_named;
   StreamCallbacks cb2;
   cb2.on_tool_call = [&](const ParsedToolCall& tc) { parsed_named.push_back(tc); };
@@ -494,6 +662,65 @@ void test_require_tool_prefilled_prefix_and_parser() {
   TEST_ASSERT(parsed_chatml[0].arguments_json.find("uname") != std::string::npos);
 }
 
+static void test_plan_prefill_chunks() {
+  using neomind_rkllm::plan_prefill_chunks;
+
+  // 1) 0 / negative total_feed -> empty
+  TEST_ASSERT(plan_prefill_chunks(0, 4096, 8).empty());
+  TEST_ASSERT(plan_prefill_chunks(-5, 4096, 8).empty());
+
+  // 2) Disabled chunking (max_chunk_tokens <= 0) or within limit -> single slice, prefill_only=false
+  {
+    auto s0 = plan_prefill_chunks(60000, 0, 8);
+    TEST_ASSERT(s0.size() == 1);
+    TEST_ASSERT(s0[0].offset == 0 && s0[0].count == 60000 && !s0[0].prefill_only);
+
+    auto s1 = plan_prefill_chunks(4096, 4096, 8);
+    TEST_ASSERT(s1.size() == 1);
+    TEST_ASSERT(s1[0].offset == 0 && s1[0].count == 4096 && !s1[0].prefill_only);
+  }
+
+  // 3) Exact multiple 8192 -> 2 slices: [0..4096 prefill_only] + [4096..8192 final]
+  {
+    auto s = plan_prefill_chunks(8192, 4096, 8);
+    TEST_ASSERT(s.size() == 2);
+    TEST_ASSERT(s[0].offset == 0 && s[0].count == 4096 && s[0].prefill_only);
+    TEST_ASSERT(s[1].offset == 4096 && s[1].count == 4096 && !s[1].prefill_only);
+  }
+
+  // 4) 4097 -> 4096 prefill_only + 1-token final slice
+  {
+    auto s = plan_prefill_chunks(4097, 4096, 8);
+    TEST_ASSERT(s.size() == 2);
+    TEST_ASSERT(s[0].offset == 0 && s[0].count == 4096 && s[0].prefill_only);
+    TEST_ASSERT(s[1].offset == 4096 && s[1].count == 1 && !s[1].prefill_only);
+  }
+
+  // 5) Unaligned chunk size 4099 with hw_align=8 rounds step down to 4096
+  {
+    auto s = plan_prefill_chunks(8200, 4099, 8);
+    TEST_ASSERT(s.size() == 3);
+    TEST_ASSERT(s[0].offset == 0 && s[0].count == 4096 && s[0].prefill_only);
+    TEST_ASSERT(s[1].offset == 4096 && s[1].count == 4096 && s[1].prefill_only);
+    TEST_ASSERT(s[2].offset == 8192 && s[2].count == 8 && !s[2].prefill_only);
+  }
+
+  // 6) Full 64K (65500 tokens) -> 15 prefill_only chunks of 4096 + final slice of 4060
+  {
+    auto s = plan_prefill_chunks(65500, 4096, 8);
+    TEST_ASSERT(s.size() == 16);
+    int total = 0;
+    for (size_t i = 0; i < 15; ++i) {
+      TEST_ASSERT(s[i].offset == static_cast<int>(i * 4096));
+      TEST_ASSERT(s[i].count == 4096);
+      TEST_ASSERT(s[i].prefill_only);
+      total += s[i].count;
+    }
+    TEST_ASSERT(s[15].offset == 61440 && s[15].count == 4060 && !s[15].prefill_only);
+    TEST_ASSERT(total + s[15].count == 65500);
+  }
+}
+
 int main() {
   test_spark_prompt();
   test_chatml_prompt_and_image_helpers();
@@ -502,6 +729,8 @@ int main() {
   test_stream_parser_stop_and_inline_thinking();
   test_sampler_thinking_budget();
   test_kv_planner();
+  test_plan_prefill_chunks();
+  test_reasoning_cache_and_prompt_overrides();
   test_detect_rep_loop();
   test_sampler_large_vocab_paths();
   test_sampler_reset_and_streaming_topk();
