@@ -14,7 +14,6 @@ set(RKNN3_MODEL_ZOO "" CACHE PATH "Path to Apache-2.0 rknn3-model-zoo checkout")
 set(JSON_INCLUDE_DIR "" CACHE PATH "Path containing nlohmann/json.hpp")
 set(RKNN3_INCLUDE_DIR "" CACHE PATH "Path containing rknn3_api.h and float16.h")
 set(RKNN3_API_LIB "" CACHE FILEPATH "Path to librknn3_api.so")
-set(RKNN3_CP_LIB "" CACHE FILEPATH "Path to librknn3_api_rkcp.so or librknn3_api_native.so")
 set(TOKENIZER_INCLUDE_DIR "" CACHE PATH "Path containing Tokenizer.h")
 set(TOKENIZER_LIB "" CACHE FILEPATH "Path to libtokenizer.a")
 set(STB_INCLUDE_DIR "" CACHE PATH "Path containing stb_image.h")
@@ -35,15 +34,11 @@ if(RKNN3_MODEL_ZOO)
   if(NOT TOKENIZER_LIB)
     set(TOKENIZER_LIB "${RKNN3_MODEL_ZOO}/3rdparty/tokenizer/lib/Linux/aarch64/libtokenizer.a")
   endif()
+  # Link only librknn3_api.so: it dlopen()s librknn3_api_rkcp.so (PCIe RK1828)
+  # or librknn3_api_native.so (on-chip RK3572) at runtime, avoiding a hard
+  # DT_NEEDED dependency on librknn3_api_rkcp.so on pure RK3572 systems.
   if(NOT RKNN3_API_LIB)
     set(RKNN3_API_LIB "${RKNN3_MODEL_ZOO}/3rdparty/rknpu3/Linux/aarch64/librknn3_api.so")
-  endif()
-  if(NOT RKNN3_CP_LIB)
-    if(EXISTS "${RKNN3_MODEL_ZOO}/3rdparty/rknpu3/Linux/aarch64/librknn3_api_rkcp.so")
-      set(RKNN3_CP_LIB "${RKNN3_MODEL_ZOO}/3rdparty/rknpu3/Linux/aarch64/librknn3_api_rkcp.so")
-    elseif(EXISTS "${RKNN3_MODEL_ZOO}/3rdparty/rknpu3/Linux/aarch64/librknn3_api_native.so")
-      set(RKNN3_CP_LIB "${RKNN3_MODEL_ZOO}/3rdparty/rknpu3/Linux/aarch64/librknn3_api_native.so")
-    endif()
   endif()
 endif()
 
@@ -66,7 +61,7 @@ target_compile_options(neomind_rkllm_core PRIVATE
 )
 
 if(BUILD_SERVER)
-  if(NOT RKNN3_INCLUDE_DIR OR NOT RKNN3_API_LIB OR NOT RKNN3_CP_LIB OR NOT TOKENIZER_INCLUDE_DIR OR NOT TOKENIZER_LIB OR NOT STB_INCLUDE_DIR)
+  if(NOT RKNN3_INCLUDE_DIR OR NOT RKNN3_API_LIB OR NOT TOKENIZER_INCLUDE_DIR OR NOT TOKENIZER_LIB OR NOT STB_INCLUDE_DIR)
     message(FATAL_ERROR "Building neomind-rkllm-server requires RKNN3_MODEL_ZOO or explicit RKNN3/Tokenizer/STB paths")
   endif()
 
@@ -87,7 +82,6 @@ if(BUILD_SERVER)
     neomind_rkllm_core
     ${TOKENIZER_LIB}
     ${RKNN3_API_LIB}
-    ${RKNN3_CP_LIB}
     pthread
     dl
   )

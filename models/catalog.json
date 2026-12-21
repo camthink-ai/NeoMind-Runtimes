@@ -1,5 +1,5 @@
 {
-    "catalog_version": 18,
+    "catalog_version": 19,
     "schema": "neomind-model-catalog/v1",
     "models": [
         {
@@ -155,8 +155,7 @@
             "quant": "w4a16",
             "format": "rknn3",
             "target_hardware": [
-                "rk1828",
-                "rk3572"
+                "rk1828"
             ],
             "min_runtime": "v0.2.0",
             "hf_repo": "CamThink/Spark-X2.6-1.7B-RKNN3",
@@ -215,8 +214,7 @@
             "role": "vlm",
             "device_id": "native",
             "target_hardware": [
-                "rk3572",
-                "rk1828"
+                "rk3572"
             ],
             "min_runtime": "v0.3.0",
             "hf_repo": "CamThink/MiniCPM-V-4.7-1B-RKNN3",
