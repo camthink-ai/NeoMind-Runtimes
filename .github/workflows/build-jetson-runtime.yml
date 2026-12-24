@@ -63,9 +63,7 @@ jobs:
             -DCMAKE_BUILD_TYPE=Release \
             -DCMAKE_CUDA_COMPILER=/usr/local/cuda/bin/nvcc \
             -DCMAKE_BUILD_WITH_INSTALL_RPATH=ON \
-            -DCMAKE_INSTALL_RPATH='$ORIGIN' \
-            -DGGML_NATIVE=OFF \
-            -DGGML_CPU_ARM_ARCH=armv8.2-a
+            -DCMAKE_INSTALL_RPATH='$ORIGIN'
           # GGML_NATIVE=OFF is NOT optional: GH's ubuntu-22.04-arm runners are
           # Neoverse (ARMv9, SVE) and native compiles SVE into libggml-cpu,
           # which SIGILLs on every Orin (Cortex-A78AE, ARMv8.2, no SVE) — the
@@ -93,10 +91,14 @@ jobs:
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
-          gh release create "runtime-${{ inputs.llama_cpp_tag }}" \
-            "${{ env.ASSET }}" \
-            --repo "${{ github.repository }}" \
-            --title "llama.cpp ${{ inputs.llama_cpp_tag }} runtimes" \
-            --notes "Jetson (Orin, sm_87): gcc-11 CUDA build.
-              SHA-256: ${{ env.SHA }}
-              Update the NeoMind pin (JETSON_RUNTIME_SHA256) with this SHA."
+          TAG="runtime-${{ inputs.llama_cpp_tag }}"
+          if gh release view "$TAG" --repo "${{ github.repository }}" >/dev/null 2>&1; then
+            gh release upload "$TAG" "${{ env.ASSET }}" --clobber --repo "${{ github.repository }}"
+          else
+            gh release create "$TAG" \
+              "${{ env.ASSET }}" \
+              --repo "${{ github.repository }}" \
+              --title "llama.cpp ${{ inputs.llama_cpp_tag }} runtimes" \
+              --notes "Jetson (Orin, sm_87): gcc-11 CUDA 12.6 build.
+                SHA-256: ${{ env.SHA }}"
+          fi
