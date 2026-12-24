@@ -2495,13 +2495,63 @@ int RknnEngine::init_decision_mode() {
     }
   }
 
+  if (cfg_.decision_incremental) {
+    rknn3_llm_param params{};
+    params.logits_name = const_cast<char*>(detected_logits_name_.c_str());
+    params.max_context_len = max_ctx_;
+    params.vocab_info.vocab_size = vocab_size_;
+    params.vocab_info.n_special_bos_id = vocab_.n_special_bos_id;
+    params.vocab_info.n_special_eos_id = vocab_.n_special_eos_id;
+    std::memcpy(params.vocab_info.special_bos_id, vocab_.special_bos_id,
+                sizeof(vocab_.special_bos_id));
+    std::memcpy(params.vocab_info.special_eos_id, vocab_.special_eos_id,
+                sizeof(vocab_.special_eos_id));
+    params.sampling_param.temperature = 1.0f;
+    params.sampling_param.repeat_penalty = 1.0f;
+    params.sampling_param.top_k = 1;
+    params.sampling_param.top_p = 1.0f;
+    base_llm_params_ = params;
+
+    sess_ = rknn3_session_init(ctx_, &params, 1);
+    if (!sess_) {
+      std::fprintf(stderr, "[decision] persistent rknn3_session_init failed\n");
+      return -1;
+    }
+    RKLLMCallback callbacks{};
+    callbacks.embed_callback = RknnEngine::cb_embed;
+    callbacks.embed_userdata = this;
+    callbacks.tokenizer_callback = RknnEngine::cb_tokenizer;
+    callbacks.tokenizer_userdata = this;
+    callbacks.output_callback = RknnEngine::cb_decision_output;
+    callbacks.output_userdata = this;
+    callbacks.output_tensors = &decision_output_tensor_;
+    callbacks.n_output_tensors = 1;
+    callbacks.result_callback = RknnEngine::cb_decision_result;
+    callbacks.result_userdata = this;
+    ret = rknn3_session_set_callback(sess_, &callbacks);
+    if (ret != RKNN3_SUCCESS) {
+      std::fprintf(stderr, "[decision] rknn3_session_set_callback failed ret=%d\n", ret);
+      rknn3_session_destroy(sess_);
+      sess_ = nullptr;
+      return ret;
+    }
+    ret = rknn3_session_set_chat_template(sess_, "", "", "");
+    if (ret != RKNN3_SUCCESS) {
+      std::fprintf(stderr, "[decision] rknn3_session_set_chat_template failed ret=%d\n", ret);
+      rknn3_session_destroy(sess_);
+      sess_ = nullptr;
+      return ret;
+    }
+  }
+
   uses_chatml_ = true;
   std::fprintf(stderr,
                "[decision] ready alias=%s device=%s core_mask=0x%x ctx=%d dim=%d "
-               "decision_token=%d logits=%s temp=%.3f vision=%s keep_vision=%s\n",
+               "decision_token=%d logits=%s temp=%.4f vision=%s keep_vision=%s incremental=%s\n",
                cfg_.model_alias.c_str(), resolved_device_id_.c_str(), llm_core_mask_,
                max_ctx_, embedding_dim_, decision_token_id_, detected_logits_name_.c_str(),
-               cfg_.decision_temp, has_vision_ ? "yes" : "no", cfg_.keep_vision ? "yes" : "no");
+               cfg_.decision_temp, has_vision_ ? "yes" : "no", cfg_.keep_vision ? "yes" : "no",
+               cfg_.decision_incremental ? "yes" : "no");
   return 0;
 }
 
@@ -2850,115 +2900,205 @@ DecisionRunResult RknnEngine::run_decision(
   }
 
   nlohmann::ordered_json answers = nlohmann::ordered_json::object();
-  for (size_t fi = 0; fi < parsed.fields.size(); ++fi) {
-    if (is_aborted && is_aborted()) {
-      release_gate();
-      res.http_status = 499;
-      res.error = "client disconnected";
-      return res;
-    }
-
-    rknn3_llm_param params{};
-    params.logits_name = const_cast<char*>(detected_logits_name_.c_str());
-    params.max_context_len = max_ctx_;
-    params.vocab_info.vocab_size = vocab_size_;
-    params.vocab_info.n_special_bos_id = vocab_.n_special_bos_id;
-    params.vocab_info.n_special_eos_id = vocab_.n_special_eos_id;
-    std::memcpy(params.vocab_info.special_bos_id, vocab_.special_bos_id,
-                sizeof(vocab_.special_bos_id));
-    std::memcpy(params.vocab_info.special_eos_id, vocab_.special_eos_id,
-                sizeof(vocab_.special_eos_id));
-    params.sampling_param.temperature = 1.0f;
-    params.sampling_param.repeat_penalty = 1.0f;
-    params.sampling_param.top_k = 1;
-    params.sampling_param.top_p = 1.0f;
-
-    RKLLMCallback callbacks{};
-    callbacks.embed_callback = RknnEngine::cb_embed;
-    callbacks.embed_userdata = this;
-    callbacks.tokenizer_callback = RknnEngine::cb_tokenizer;
-    callbacks.tokenizer_userdata = this;
-    callbacks.output_callback = RknnEngine::cb_decision_output;
-    callbacks.output_userdata = this;
-    callbacks.output_tensors = &decision_output_tensor_;
-    callbacks.n_output_tensors = 1;
-    callbacks.result_callback = RknnEngine::cb_decision_result;
-    callbacks.result_userdata = this;
-
-    decision_received_ = false;
-    decision_callback_error_ = false;
-
-    const int64_t tf0 = now_us();
-    rknn3_session* s = rknn3_session_init(ctx_, &params, 1);
-    if (!s) {
-      release_gate();
-      res.http_status = 500;
-      res.error = "rknn3_session_init failed for decision field";
-      return res;
-    }
-    int ret = rknn3_session_set_callback(s, &callbacks);
-    if (ret != RKNN3_SUCCESS) {
-      rknn3_session_destroy(s);
-      release_gate();
-      res.http_status = 500;
-      res.error = "rknn3_session_set_callback failed ret=" + std::to_string(ret);
-      return res;
-    }
-
-    rknn3_llm_input input{};
-    if (!decoded_images.empty()) {
-      input.input_type = RKNN3_LLM_INPUT_MULTIMODAL;
-      input.multimodal_input.name = "input_embeds";
-      input.multimodal_input.tokens = tokens.data();
-      input.multimodal_input.n_tokens = positions[fi];
-      input.multimodal_input.image.image_embed = all_img_embeds.data();
-      input.multimodal_input.image.n_image = static_cast<int>(decoded_images.size());
-      input.multimodal_input.image.n_image_tokens = vision_n_tokens_;
-      input.multimodal_input.image.image_width = static_cast<uint32_t>(vision_w_);
-      input.multimodal_input.image.image_height = static_cast<uint32_t>(vision_h_);
-      input.multimodal_input.image.image_start = "<|vision_start|>";
-      input.multimodal_input.image.image_end = "<|vision_end|>";
-      input.multimodal_input.image.image_content = "<|image_pad|>";
-    } else {
-      input.input_type = RKNN3_LLM_INPUT_TOKEN;
-      input.llm_input.name = "input";
-      input.llm_input.tokens = tokens.data();
-      input.llm_input.n_tokens = positions[fi];
-    }
-
-    rknn3_llm_infer_param infer{};
-    infer.keep_history = 0;
-    infer.max_new_tokens = 1;
-    infer.prefill_only = true;
-    infer.disable_sampling = true;
-
-    ret = rknn3_session_run(s, &input, 1, &infer);
-    int destroy_ret = rknn3_session_destroy(s);
-    prefill_ms += static_cast<double>(now_us() - tf0) / 1000.0;
-
-    if (ret != RKNN3_SUCCESS || destroy_ret != RKNN3_SUCCESS ||
-        !decision_received_ || decision_callback_error_) {
-      release_gate();
-      res.http_status = 500;
-      res.error = "decision inference failed ret=" + std::to_string(ret);
-      return res;
-    }
-
-    nlohmann::ordered_json ans;
-    if (!build_systemone_answer(parsed.fields[fi], decision_logits_, parsed.temperature, ans, err)) {
+  if (cfg_.decision_incremental && sess_) {
+    std::vector<DecisionPrefillSlice> slices;
+    if (!plan_decision_slices(positions, count, slices, err)) {
       release_gate();
       res.http_status = 500;
       res.error = std::move(err);
       return res;
     }
-    answers[parsed.fields[fi].key] = std::move(ans);
+    const bool multi_field = parsed.fields.size() > 1;
+    bool kv_dirty = false;
+    struct KvClearGuard {
+      rknn3_session* sess;
+      bool* dirty;
+      ~KvClearGuard() {
+        if (sess && dirty && *dirty) {
+          rknn3_session_clear_kvcache(sess, RKNN3_KVCACHE_CLEAR_ALL, nullptr);
+          *dirty = false;
+        }
+      }
+    } kv_guard{sess_, &kv_dirty};
+
+    for (size_t fi = 0; fi < parsed.fields.size(); ++fi) {
+      if (is_aborted && is_aborted()) {
+        release_gate();
+        res.http_status = 499;
+        res.error = "client disconnected";
+        return res;
+      }
+
+      const DecisionPrefillSlice& sl = slices[fi];
+      decision_received_ = false;
+      decision_callback_error_ = false;
+
+      rknn3_llm_input input{};
+      if (sl.is_first && !decoded_images.empty()) {
+        input.input_type = RKNN3_LLM_INPUT_MULTIMODAL;
+        input.multimodal_input.name = "input_embeds";
+        input.multimodal_input.tokens = tokens.data();
+        input.multimodal_input.n_tokens = sl.count;
+        input.multimodal_input.image.image_embed = all_img_embeds.data();
+        input.multimodal_input.image.n_image = static_cast<int>(decoded_images.size());
+        input.multimodal_input.image.n_image_tokens = vision_n_tokens_;
+        input.multimodal_input.image.image_width = static_cast<uint32_t>(vision_w_);
+        input.multimodal_input.image.image_height = static_cast<uint32_t>(vision_h_);
+        input.multimodal_input.image.image_start = "<|vision_start|>";
+        input.multimodal_input.image.image_end = "<|vision_end|>";
+        input.multimodal_input.image.image_content = "<|image_pad|>";
+      } else {
+        input.input_type = RKNN3_LLM_INPUT_TOKEN;
+        input.llm_input.name = "input";
+        input.llm_input.tokens = tokens.data() + sl.offset;
+        input.llm_input.n_tokens = sl.count;
+      }
+
+      rknn3_llm_infer_param infer{};
+      // Multi-field requests MUST keep_history=1 on every slice (including the last)
+      // because RKNN3 discards prior KV chunks when keep_history=0 is passed on a
+      // continuation slice; KvClearGuard resets the session KV cache right after.
+      infer.keep_history = multi_field ? 1 : 0;
+      infer.max_new_tokens = 1;
+      infer.prefill_only = true;
+      infer.disable_sampling = true;
+      if (multi_field) {
+        kv_dirty = true;
+      }
+
+      const int64_t tf0 = now_us();
+      int ret = rknn3_session_run(sess_, &input, 1, &infer);
+      prefill_ms += static_cast<double>(now_us() - tf0) / 1000.0;
+
+      if (ret != RKNN3_SUCCESS || !decision_received_ || decision_callback_error_) {
+        kv_dirty = true;
+        release_gate();
+        res.http_status = 500;
+        res.error = "decision incremental inference failed ret=" + std::to_string(ret);
+        return res;
+      }
+
+      nlohmann::ordered_json ans;
+      if (!build_systemone_answer(parsed.fields[fi], decision_logits_, parsed.temperature, ans, err)) {
+        release_gate();
+        res.http_status = 500;
+        res.error = std::move(err);
+        return res;
+      }
+      answers[parsed.fields[fi].key] = std::move(ans);
+    }
+  } else {
+    for (size_t fi = 0; fi < parsed.fields.size(); ++fi) {
+      if (is_aborted && is_aborted()) {
+        release_gate();
+        res.http_status = 499;
+        res.error = "client disconnected";
+        return res;
+      }
+
+      rknn3_llm_param params{};
+      params.logits_name = const_cast<char*>(detected_logits_name_.c_str());
+      params.max_context_len = max_ctx_;
+      params.vocab_info.vocab_size = vocab_size_;
+      params.vocab_info.n_special_bos_id = vocab_.n_special_bos_id;
+      params.vocab_info.n_special_eos_id = vocab_.n_special_eos_id;
+      std::memcpy(params.vocab_info.special_bos_id, vocab_.special_bos_id,
+                  sizeof(vocab_.special_bos_id));
+      std::memcpy(params.vocab_info.special_eos_id, vocab_.special_eos_id,
+                  sizeof(vocab_.special_eos_id));
+      params.sampling_param.temperature = 1.0f;
+      params.sampling_param.repeat_penalty = 1.0f;
+      params.sampling_param.top_k = 1;
+      params.sampling_param.top_p = 1.0f;
+
+      RKLLMCallback callbacks{};
+      callbacks.embed_callback = RknnEngine::cb_embed;
+      callbacks.embed_userdata = this;
+      callbacks.tokenizer_callback = RknnEngine::cb_tokenizer;
+      callbacks.tokenizer_userdata = this;
+      callbacks.output_callback = RknnEngine::cb_decision_output;
+      callbacks.output_userdata = this;
+      callbacks.output_tensors = &decision_output_tensor_;
+      callbacks.n_output_tensors = 1;
+      callbacks.result_callback = RknnEngine::cb_decision_result;
+      callbacks.result_userdata = this;
+
+      decision_received_ = false;
+      decision_callback_error_ = false;
+
+      const int64_t tf0 = now_us();
+      rknn3_session* s = rknn3_session_init(ctx_, &params, 1);
+      if (!s) {
+        release_gate();
+        res.http_status = 500;
+        res.error = "rknn3_session_init failed for decision field";
+        return res;
+      }
+      int ret = rknn3_session_set_callback(s, &callbacks);
+      if (ret != RKNN3_SUCCESS) {
+        rknn3_session_destroy(s);
+        release_gate();
+        res.http_status = 500;
+        res.error = "rknn3_session_set_callback failed ret=" + std::to_string(ret);
+        return res;
+      }
+
+      rknn3_llm_input input{};
+      if (!decoded_images.empty()) {
+        input.input_type = RKNN3_LLM_INPUT_MULTIMODAL;
+        input.multimodal_input.name = "input_embeds";
+        input.multimodal_input.tokens = tokens.data();
+        input.multimodal_input.n_tokens = positions[fi];
+        input.multimodal_input.image.image_embed = all_img_embeds.data();
+        input.multimodal_input.image.n_image = static_cast<int>(decoded_images.size());
+        input.multimodal_input.image.n_image_tokens = vision_n_tokens_;
+        input.multimodal_input.image.image_width = static_cast<uint32_t>(vision_w_);
+        input.multimodal_input.image.image_height = static_cast<uint32_t>(vision_h_);
+        input.multimodal_input.image.image_start = "<|vision_start|>";
+        input.multimodal_input.image.image_end = "<|vision_end|>";
+        input.multimodal_input.image.image_content = "<|image_pad|>";
+      } else {
+        input.input_type = RKNN3_LLM_INPUT_TOKEN;
+        input.llm_input.name = "input";
+        input.llm_input.tokens = tokens.data();
+        input.llm_input.n_tokens = positions[fi];
+      }
+
+      rknn3_llm_infer_param infer{};
+      infer.keep_history = 0;
+      infer.max_new_tokens = 1;
+      infer.prefill_only = true;
+      infer.disable_sampling = true;
+
+      ret = rknn3_session_run(s, &input, 1, &infer);
+      int destroy_ret = rknn3_session_destroy(s);
+      prefill_ms += static_cast<double>(now_us() - tf0) / 1000.0;
+
+      if (ret != RKNN3_SUCCESS || destroy_ret != RKNN3_SUCCESS ||
+          !decision_received_ || decision_callback_error_) {
+        release_gate();
+        res.http_status = 500;
+        res.error = "decision inference failed ret=" + std::to_string(ret);
+        return res;
+      }
+
+      nlohmann::ordered_json ans;
+      if (!build_systemone_answer(parsed.fields[fi], decision_logits_, parsed.temperature, ans, err)) {
+        release_gate();
+        res.http_status = 500;
+        res.error = std::move(err);
+        return res;
+      }
+      answers[parsed.fields[fi].key] = std::move(ans);
+    }
   }
 
   const uint64_t seq = ++decision_seq_;
   const double total_ms = static_cast<double>(now_us() - t_start_us) / 1000.0;
   std::fprintf(stderr,
-               "[sysone %llu] fields=%zu images=%zu tokens=%d temp=%.2f vis_load=%.1fms vis_run=%.1fms pf=%.1fms total=%.1fms\n",
-               static_cast<unsigned long long>(seq), parsed.fields.size(), decoded_images.size(),
+               "[sysone %llu] inc=%d fields=%zu images=%zu tokens=%d temp=%.4f vis_load=%.1fms vis_run=%.1fms pf=%.1fms total=%.1fms\n",
+               static_cast<unsigned long long>(seq), cfg_.decision_incremental ? 1 : 0,
+               parsed.fields.size(), decoded_images.size(),
                count, parsed.temperature, vision_load_ms, vision_run_ms, prefill_ms, total_ms);
 
 #if defined(__linux__) && defined(__GLIBC__)
@@ -2977,6 +3117,8 @@ DecisionRunResult RknnEngine::run_decision(
       {"usage", {{"input_tokens", count}, {"output_tokens", 0}}},
       {"timings",
        {
+           {"incremental", cfg_.decision_incremental},
+           {"n_fields", parsed.fields.size()},
            {"vision_load_ms", vision_load_ms},
            {"vision_run_ms", vision_run_ms},
            {"prefill_ms", prefill_ms},

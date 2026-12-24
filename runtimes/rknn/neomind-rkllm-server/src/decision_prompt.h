@@ -25,6 +25,14 @@ inline constexpr const char* kDecisionSystemPrompt =
     "Use the field names and symbols exactly as given. Do not include "
     "explanations, Markdown, or extra text.";
 
+inline constexpr float kDefaultDecisionTemp = 2.74776055f;
+
+struct DecisionPrefillSlice {
+  int offset = 0;
+  int count = 0;
+  bool is_first = false;
+};
+
 struct DecisionFieldSpec {
   std::string key;
   std::string type;  // "noul" | "choice" | "score"
@@ -39,8 +47,14 @@ struct ParsedDecisionRequest {
   nlohmann::ordered_json state;
   std::vector<DecisionFieldSpec> fields;
   std::vector<std::string> image_data_urls;
-  float temperature = 1.5f;
+  float temperature = kDefaultDecisionTemp;
 };
+
+bool plan_decision_slices(
+    const std::vector<int>& positions,
+    int total_tokens,
+    std::vector<DecisionPrefillSlice>& out,
+    std::string& err);
 
 bool parse_systemone_request(
     const nlohmann::ordered_json& body,

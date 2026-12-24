@@ -8,11 +8,14 @@
 
 #include "decision_prompt.h"
 
+using neomind_rkllm::DecisionPrefillSlice;
 using neomind_rkllm::ParsedDecisionRequest;
 using neomind_rkllm::build_intern_decision_prompt;
 using neomind_rkllm::build_systemone_answer;
 using neomind_rkllm::calibrate_decision_probabilities;
+using neomind_rkllm::kDefaultDecisionTemp;
 using neomind_rkllm::parse_systemone_request;
+using neomind_rkllm::plan_decision_slices;
 using ordered_json = nlohmann::ordered_json;
 
 static void test_parse_and_order_preservation() {
@@ -177,10 +180,81 @@ static void test_answers_and_calibration() {
   assert(s_ans.contains("confidence"));
 }
 
+static void test_slices_aliases_and_default_temp() {
+  std::vector<DecisionPrefillSlice> slices;
+  std::string err;
+
+  // Single field
+  assert(plan_decision_slices({120}, 150, slices, err));
+  assert(slices.size() == 1);
+  assert(slices[0].offset == 0 && slices[0].count == 120 && slices[0].is_first);
+
+  // Three fields
+  assert(plan_decision_slices({100, 108, 117}, 125, slices, err));
+  assert(slices.size() == 3);
+  assert(slices[0].offset == 0 && slices[0].count == 100 && slices[0].is_first);
+  assert(slices[1].offset == 100 && slices[1].count == 8 && !slices[1].is_first);
+  assert(slices[2].offset == 108 && slices[2].count == 9 && !slices[2].is_first);
+
+  // Invalid cases
+  assert(!plan_decision_slices({}, 10, slices, err));
+  assert(!plan_decision_slices({0}, 10, slices, err));
+  assert(!plan_decision_slices({10}, 10, slices, err));
+  assert(!plan_decision_slices({50, 50}, 100, slices, err));
+  assert(!plan_decision_slices({50, 40}, 100, slices, err));
+  assert(!plan_decision_slices({50, 120}, 100, slices, err));
+
+  // Protocol aliases + default calibration temp propagation
+  ordered_json req = ordered_json::parse(R"({
+    "state": "parcel check",
+    "questions": {
+      "is_damaged": { "type": "predicate", "instructions": "Damaged?" },
+      "route_opts": {
+        "type": "choice",
+        "instructions": "Route via options",
+        "options": [
+          { "value": "sort", "description": "Normal sort" },
+          { "label": "review", "description": "Manual review" }
+        ]
+      },
+      "route_choices": {
+        "type": "choice",
+        "instructions": "Route via choices",
+        "choices": ["fast", "slow"]
+      },
+      "sev_levels": {
+        "type": "score",
+        "instructions": "Severity levels",
+        "levels": [
+          { "description": "ok" },
+          { "label": "warn" },
+          "critical"
+        ]
+      }
+    }
+  })");
+  ParsedDecisionRequest parsed;
+  assert(parse_systemone_request(req, 0.0f, parsed, err));
+  assert(std::fabs(parsed.temperature - kDefaultDecisionTemp) < 1e-5f);
+  assert(parsed.fields.size() == 4);
+  assert(parsed.fields[0].type == "noul");
+  assert(parsed.fields[1].type == "choice" && parsed.fields[1].options.size() == 2);
+  assert(parsed.fields[1].options[0].first == "sort");
+  assert(parsed.fields[1].options[1].first == "review");
+  assert(parsed.fields[1].options[1].second == "Manual review");
+  assert(parsed.fields[2].type == "choice" && parsed.fields[2].options.size() == 2);
+  assert(parsed.fields[2].options[0].first == "fast");
+  assert(parsed.fields[3].type == "score" && parsed.fields[3].options.size() == 3);
+  assert(parsed.fields[3].options[0].second == "ok");
+  assert(parsed.fields[3].options[1].second == "warn");
+  assert(parsed.fields[3].options[2].second == "critical");
+}
+
 int main() {
   test_parse_and_order_preservation();
   test_image_extraction_and_rejections();
   test_answers_and_calibration();
+  test_slices_aliases_and_default_temp();
   std::puts("test_decision_prompt: OK");
   return 0;
 }

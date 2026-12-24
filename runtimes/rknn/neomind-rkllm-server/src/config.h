@@ -21,7 +21,8 @@ struct ServerConfig {
   std::string audio_path;
 
   std::string mode = "chat";  // chat | decision
-  float decision_temp = 1.5f;
+  float decision_temp = 2.74776055f;  // official Intern-Decision-0.8B NLL calibration
+  bool decision_incremental = true;   // single persistent session + keep_history=1 slice prefill
   bool keep_vision = false;
 
   std::string device_id = "0001:11:00.0";

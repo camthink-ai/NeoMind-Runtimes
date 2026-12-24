@@ -138,6 +138,9 @@ bool parse_field(
   }
   field.key = key;
   field.type = q["type"].get<std::string>();
+  if (field.type == "predicate") {
+    field.type = "noul";
+  }
   if (q.contains("instructions")) {
     if (!q["instructions"].is_string()) {
       err = "question '" + key + "' 'instructions' must be a string";
@@ -148,12 +151,28 @@ bool parse_field(
 
   const bool has_criteria = q.contains("criteria") && !q["criteria"].is_null();
   const nlohmann::ordered_json empty_json;
-  const nlohmann::ordered_json& criteria = has_criteria ? q["criteria"] : empty_json;
+  const nlohmann::ordered_json* criteria_ptr = has_criteria ? &q["criteria"] : &empty_json;
+  bool effective_has_criteria = has_criteria;
+  if (!effective_has_criteria && field.type == "choice") {
+    if (q.contains("options") && !q["options"].is_null()) {
+      criteria_ptr = &q["options"];
+      effective_has_criteria = true;
+    } else if (q.contains("choices") && !q["choices"].is_null()) {
+      criteria_ptr = &q["choices"];
+      effective_has_criteria = true;
+    }
+  } else if (!effective_has_criteria && field.type == "score") {
+    if (q.contains("levels") && !q["levels"].is_null()) {
+      criteria_ptr = &q["levels"];
+      effective_has_criteria = true;
+    }
+  }
+  const nlohmann::ordered_json& criteria = *criteria_ptr;
 
   if (field.type == "noul") {
     std::string no_desc = "The answer is no (negative, or disagree with the claim).";
     std::string yes_desc = "The answer is yes (affirmative, or align with the claim).";
-    if (has_criteria) {
+    if (effective_has_criteria) {
       if (!criteria.is_object() || criteria.size() != 2) {
         err = "noul question '" + key + "' criteria must be a 2-key object";
         return false;
@@ -187,7 +206,7 @@ bool parse_field(
     field.options.push_back({"no", no_desc});
     field.options.push_back({"yes", yes_desc});
   } else if (field.type == "choice") {
-    if (!has_criteria) {
+    if (!effective_has_criteria) {
       err = "choice question '" + key + "' requires 'criteria'";
       return false;
     }
@@ -201,29 +220,58 @@ bool parse_field(
       }
     } else if (criteria.is_array()) {
       for (const auto& item : criteria) {
-        if (!item.is_string()) {
-          err = "choice question '" + key + "' criteria array elements must be strings";
+        if (item.is_string()) {
+          std::string s = item.get<std::string>();
+          field.options.push_back({s, s});
+        } else if (item.is_object()) {
+          std::string label;
+          if (item.contains("value") && item["value"].is_string()) {
+            label = item["value"].get<std::string>();
+          } else if (item.contains("label") && item["label"].is_string()) {
+            label = item["label"].get<std::string>();
+          } else {
+            err = "choice question '" + key + "' criteria object elements require string 'value' or 'label'";
+            return false;
+          }
+          std::string desc = label;
+          if (item.contains("description") && item["description"].is_string()) {
+            desc = item["description"].get<std::string>();
+          }
+          field.options.push_back({std::move(label), std::move(desc)});
+        } else {
+          err = "choice question '" + key + "' criteria array elements must be strings or objects";
           return false;
         }
-        std::string s = item.get<std::string>();
-        field.options.push_back({s, s});
       }
     } else {
-      err = "choice question '" + key + "' criteria must be an object or array of strings";
+      err = "choice question '" + key + "' criteria must be an object or array";
       return false;
     }
   } else if (field.type == "score") {
-    if (!has_criteria) {
+    if (!effective_has_criteria) {
       err = "score question '" + key + "' requires 'criteria'";
       return false;
     }
     if (criteria.is_array()) {
       for (size_t i = 0; i < criteria.size(); ++i) {
-        if (!criteria[i].is_string()) {
-          err = "score question '" + key + "' criteria array elements must be strings";
+        const auto& item = criteria[i];
+        std::string desc;
+        if (item.is_string()) {
+          desc = item.get<std::string>();
+        } else if (item.is_object()) {
+          if (item.contains("description") && item["description"].is_string()) {
+            desc = item["description"].get<std::string>();
+          } else if (item.contains("label") && item["label"].is_string()) {
+            desc = item["label"].get<std::string>();
+          } else {
+            err = "score question '" + key + "' criteria object elements require string 'description' or 'label'";
+            return false;
+          }
+        } else {
+          err = "score question '" + key + "' criteria array elements must be strings or objects";
           return false;
         }
-        field.options.push_back({std::to_string(i), criteria[i].get<std::string>()});
+        field.options.push_back({std::to_string(i), std::move(desc)});
         field.score_values.push_back(static_cast<float>(i));
       }
     } else if (criteria.is_object()) {
@@ -270,6 +318,36 @@ float normalized_confidence(const std::vector<float>& probs) {
 
 }  // namespace
 
+bool plan_decision_slices(
+    const std::vector<int>& positions,
+    int total_tokens,
+    std::vector<DecisionPrefillSlice>& out,
+    std::string& err) {
+  out.clear();
+  if (positions.empty()) {
+    err = "decision positions must not be empty";
+    return false;
+  }
+  if (total_tokens <= 0) {
+    err = "total_tokens must be positive";
+    return false;
+  }
+  if (positions[0] <= 0 || positions[0] >= total_tokens) {
+    err = "first decision position out of bounds";
+    return false;
+  }
+  out.reserve(positions.size());
+  out.push_back({0, positions[0], true});
+  for (size_t i = 1; i < positions.size(); ++i) {
+    if (positions[i] <= positions[i - 1] || positions[i] >= total_tokens) {
+      err = "decision positions must be strictly increasing and within token bounds";
+      return false;
+    }
+    out.push_back({positions[i - 1], positions[i] - positions[i - 1], false});
+  }
+  return true;
+}
+
 bool parse_systemone_request(
     const nlohmann::ordered_json& body,
     float default_temp,
@@ -296,7 +374,8 @@ bool parse_systemone_request(
     out.state = nlohmann::ordered_json(nullptr);
   }
 
-  out.temperature = (std::isfinite(default_temp) && default_temp > 0.0f) ? default_temp : 1.5f;
+  out.temperature =
+      (std::isfinite(default_temp) && default_temp > 0.0f) ? default_temp : kDefaultDecisionTemp;
   if (body.contains("temperature") && !body["temperature"].is_null()) {
     if (!body["temperature"].is_number()) {
       err = "'temperature' must be a positive number";

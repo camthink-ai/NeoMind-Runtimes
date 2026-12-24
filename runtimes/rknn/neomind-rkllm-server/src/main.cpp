@@ -36,7 +36,8 @@ void print_usage(const char* prog) {
                "--embed <file.bin> [--rope <file.safetensors>] [--vision <vit.rknn>] [options]\n"
                "  --device-id <id>          RKNN3 device ID or 'native' (default: 0001:11:00.0)\n"
                "  --mode <chat|decision>    Server mode: chat (default) or SystemOne decision\n"
-               "  --decision-temp <f>       Default calibration temperature in decision mode (default: 1.5)\n"
+               "  --decision-temp <f>       Default calibration temperature in decision mode (default: 2.7478)\n"
+               "  --decision-incremental on|off  Reuse session + incremental KV across fields (default: on)\n"
                "  --keep-vision on|off      Keep vision model resident in decision mode (default: off)\n"
                "  --core-mask <hex>         NPU core mask (default: 0xff, or 0x1 on native)\n"
                "  --vision, --mmproj <file> Optional RKNN3 vision encoder model\n"
@@ -260,6 +261,16 @@ int main(int argc, char** argv) {
       cfg.decision_temp = std::strtof(need_val(arg.c_str()), nullptr);
       if (!(cfg.decision_temp > 0.0f) || !std::isfinite(cfg.decision_temp)) {
         std::fprintf(stderr, "invalid --decision-temp (expected finite float > 0)\n");
+        return 2;
+      }
+    } else if (arg == "--decision-incremental") {
+      std::string v = need_val(arg.c_str());
+      if (v == "on" || v == "1" || v == "true") {
+        cfg.decision_incremental = true;
+      } else if (v == "off" || v == "0" || v == "false") {
+        cfg.decision_incremental = false;
+      } else {
+        std::fprintf(stderr, "invalid --decision-incremental '%s' (expected on|off)\n", v.c_str());
         return 2;
       }
     } else if (arg == "--keep-vision") {

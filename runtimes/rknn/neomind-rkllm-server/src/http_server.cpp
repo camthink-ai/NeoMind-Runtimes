@@ -608,6 +608,11 @@ void HttpServer::handle_client(int client_fd) {
                {"supports_thinking", !engine_.is_decision_mode() && supports_thinking},
            }},
       };
+      if (engine_.is_decision_mode()) {
+        props["decision_temp"] = cfg_.decision_temp;
+        props["decision_incremental"] = cfg_.decision_incremental;
+        props["decision_primitives"] = nlohmann::json::array({"noul", "choice", "score"});
+      }
       send_json_response(client_fd, 200, "OK", props, reply_keep_alive);
       if (!reply_keep_alive) return;
       continue;
@@ -691,7 +696,7 @@ void HttpServer::handle_client(int client_fd) {
       continue;
     }
 
-    if (method == "POST" && path == "/v1/systemone") {
+    if (method == "POST" && (path == "/v1/systemone" || path == "/v1/decisions")) {
       if (!engine_.is_decision_mode()) {
         send_error_response(client_fd, 501, "Not Implemented", "unsupported_endpoint",
                             "Server is not running in decision mode", reply_keep_alive);
