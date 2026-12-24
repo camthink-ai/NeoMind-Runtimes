@@ -1,5 +1,5 @@
 {
-    "catalog_version": 20,
+    "catalog_version": 21,
     "schema": "neomind-model-catalog/v1",
     "models": [
         {
@@ -328,6 +328,67 @@
                     "role": "vision_weight",
                     "sha256": "1180c641a95aa1caadb13cbc35083330bdfeb7ef497a6b0c6726e257b4c1916d",
                     "size_bytes": 353811968
+                }
+            ]
+        },
+        {
+            "id": "intern-decision-0.8b-rk1828",
+            "name": "Intern-Decision-0.8B (RK1828 NPU)",
+            "file_name": "Intern-Decision-0.8B-llm.rknn",
+            "sha256": "f8281df35f668f1e3645612095cd1dfd847e02f149c4eb62ce6bce35045d5921",
+            "quant": "w4a16",
+            "format": "rknn3",
+            "role": "decision",
+            "device_id": "0001:11:00.0",
+            "target_hardware": [
+                "rk1828"
+            ],
+            "min_runtime": "v0.5.6",
+            "hf_repo": "CamThink/Intern-Decision-0.8B-RKNN3",
+            "hf_file": "",
+            "size_bytes": 1058888615,
+            "default_ctx": 4096,
+            "max_ctx": 4096,
+            "default_thinking": false,
+            "min_ram_mb": 256,
+            "notes": "RK1828 8-core NPU · System One decision companion (W4A16 + Vision) · ~332ms/q · 350MB DDR",
+            "recommended": false,
+            "files": [
+                {
+                    "file_name": "Intern-Decision-0.8B-llm.rknn",
+                    "role": "model",
+                    "sha256": "f8281df35f668f1e3645612095cd1dfd847e02f149c4eb62ce6bce35045d5921",
+                    "size_bytes": 16558776
+                },
+                {
+                    "file_name": "Intern-Decision-0.8B-llm.weight",
+                    "role": "weight",
+                    "sha256": "9d257f94d8e805543d5a77c52f30805a3891099167757a658045e7d44cbccc45",
+                    "size_bytes": 307710464
+                },
+                {
+                    "file_name": "Intern-Decision-0.8B-llm.tokenizer.gguf",
+                    "role": "tokenizer",
+                    "sha256": "7218038c91e7229d1417b2eb223a3190fc246f7364b6ce70579efa82ad102000",
+                    "size_bytes": 10942271
+                },
+                {
+                    "file_name": "Intern-Decision-0.8B-llm.embed.bin",
+                    "role": "embed",
+                    "sha256": "703d76a6923d2b1fad57d11e9e11dc60b2c2db6b448ab4a1a98aa7e1c6327877",
+                    "size_bytes": 508559360
+                },
+                {
+                    "file_name": "Intern-Decision-0.8B-vision.rknn",
+                    "role": "vision",
+                    "sha256": "843c4cd9fe0906aca52394fb238064d09f5d5ba66378c653e23f4d917c89dbb0",
+                    "size_bytes": 3231664
+                },
+                {
+                    "file_name": "Intern-Decision-0.8B-vision.weight",
+                    "role": "vision_weight",
+                    "sha256": "172933e40b0c8b829aeb4004f61b9aa04bbe99894f734c45a0a9691b989c1ce6",
+                    "size_bytes": 211886080
                 }
             ]
         }
