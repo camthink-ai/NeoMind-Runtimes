@@ -1,5 +1,5 @@
 {
-    "catalog_version": 21,
+    "catalog_version": 22,
     "schema": "neomind-model-catalog/v1",
     "models": [
         {
@@ -145,6 +145,31 @@
                 "size_bytes": 203031872
             },
             "notes": "Vision companion (VLM) · Thinking-first · Q8 mmproj 203MB · >= b11960",
+            "recommended": false
+        },
+        {
+            "id": "vllm-d3-lite",
+            "name": "vLLM-d3-Lite (0.8B Decision)",
+            "file_name": "vllm-d3-lite-q8_0.gguf",
+            "sha256": "14e1d3ad398bdc245b5afe42e4e2a90e12b17fac699d3ab28c3b7632aaacc827",
+            "quant": "q8_0",
+            "role": "decision",
+            "min_runtime": "b12977",
+            "hf_repo": "ggml-org/vllm-d3-lite-GGUF",
+            "hf_file": "vllm-d3-lite-Q8_0.gguf",
+            "size_bytes": 1082017408,
+            "default_ctx": 4096,
+            "max_ctx": 8192,
+            "default_thinking": false,
+            "min_ram_mb": 2048,
+            "mmproj": {
+                "file_name": "mmproj-vllm-d3-lite-q8_0.gguf",
+                "sha256": "40d3a061297657928dcb6ddc055f175bde582c3696483c1b70fc08c35b087255",
+                "hf_repo": "ggml-org/vllm-d3-lite-GGUF",
+                "hf_file": "mmproj-vllm-d3-lite-Q8_0.gguf",
+                "size_bytes": 115923744
+            },
+            "notes": "Apache-2.0 · Multimodal (Text+Vision) System One decision companion · Qwen3.5-0.8B · ~1.14GB · >= b12977",
             "recommended": false
         },
         {
