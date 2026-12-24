@@ -16,14 +16,14 @@
    "sha256": "04cd7ce1d5d3f4217cc0346010e5212035688afccfb47a15f12bf19f5a9850e0"
   },
   "rknn3": {
-   "tag": "v0.5.4",
-   "asset": "neomind-rkllm-server-v0.5.4-linux-aarch64-rknn3.tar.gz",
-   "sha256": "765f2f86a731a41e349de87c89f038445d0adcb37bcfe9235b5e78f57e9f1327"
+   "tag": "v0.5.5",
+   "asset": "neomind-rkllm-server-v0.5.5-linux-aarch64-rknn3.tar.gz",
+   "sha256": "dc338da7c6b17d65f90c6938f5c1ff24522ffe44fcea3631f5e525cc12f306d5"
   }
  },
  "notes": {
-  "zh": "llama.cpp 升级至 b12977；RKNN3 升级至 v0.5.4，实现 64K 分块 prefill、多轮 ActiveReasoningCache / KV 尾缀高命中复用、SSE 保活与断连中止、以及 /props runtime=rknn3 权威标识。",
-  "en": "Updates llama.cpp to b12977 and RKNN3 to v0.5.4 with 64K chunked prefill, multi-turn ActiveReasoningCache & KV tail reuse, SSE prefill keepalive + disconnect cancel, and /props runtime=rknn3 identification."
+  "zh": "llama.cpp 升级至 b12977；RKNN3 升级至 v0.5.5，修复 keep_history=0（cache_prompt: false / --kv off / recurrent 模型）分块 prefill 最后一片丢失前序 KV 的问题并在生成后清理 KV，同时解耦 librknn3_api.so 动态链接以兼容纯 RK3572 主机。",
+  "en": "Updates llama.cpp to b12977 and RKNN3 to v0.5.5, preserving prior chunk KV on the final prefill slice when keep_history=0 (cache_prompt: false / --kv off / recurrent models) with post-generation KV cleanup, and decoupling librknn3_api.so linking for pure RK3572 hosts."
  },
  "min_platform": "0.0.1"
 }

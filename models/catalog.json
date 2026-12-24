@@ -1,5 +1,5 @@
 {
-    "catalog_version": 19,
+    "catalog_version": 20,
     "schema": "neomind-model-catalog/v1",
     "models": [
         {
@@ -205,10 +205,67 @@
             ]
         },
         {
+            "id": "sparkx2.6-4b-rk1828",
+            "name": "Spark-X2.6-4B (RK1828 NPU)",
+            "file_name": "Spark-X2.6-4B-65536-int8kv.rknn",
+            "sha256": "ec81cad908131c0535bedf9ea7d2dbc7de2c515a4a30df4eeea942e15ede0d8c",
+            "quant": "w4a16",
+            "format": "rknn3",
+            "target_hardware": [
+                "rk1828"
+            ],
+            "min_runtime": "v0.5.5",
+            "hf_repo": "CamThink/Spark-X2.6-4B-RKNN3",
+            "hf_file": "",
+            "size_bytes": 3277485166,
+            "default_ctx": 32768,
+            "max_ctx": 40960,
+            "default_thinking": true,
+            "min_ram_mb": 512,
+            "temperature": 1.0,
+            "top_p": 0.95,
+            "top_k": 0,
+            "repeat_penalty": 1.0,
+            "notes": "RK1828 NPU · 32K ctx (Q8 KV) · ~65 tok/s · Apache-2.0",
+            "recommended": false,
+            "files": [
+                {
+                    "file_name": "Spark-X2.6-4B-65536-int8kv.rknn",
+                    "role": "model",
+                    "sha256": "ec81cad908131c0535bedf9ea7d2dbc7de2c515a4a30df4eeea942e15ede0d8c",
+                    "size_bytes": 25962008
+                },
+                {
+                    "file_name": "Spark-X2.6-4B.weight",
+                    "role": "weight",
+                    "sha256": "b04bae2c4fe1ce3f8f14ddbf383c5b734d8a5e710d0e226a6560548e7fcf1bc9",
+                    "size_bytes": 2491176960
+                },
+                {
+                    "file_name": "Spark-X2.6-4B.tokenizer.gguf",
+                    "role": "tokenizer",
+                    "sha256": "bb8336c183121a5cce943b84ef56cd2be6045ab0191934805f48fe4325db16c4",
+                    "size_bytes": 5370654
+                },
+                {
+                    "file_name": "Spark-X2.6-4B.embed.bin",
+                    "role": "embed",
+                    "sha256": "d440b96bdd3c85309f511c9b49a13841e2802d7a735085df04520fd8e4633530",
+                    "size_bytes": 671088640
+                },
+                {
+                    "file_name": "Spark-X2.6-4B-65536-int8kv.safetensors",
+                    "role": "rope",
+                    "sha256": "09d062015448820ecb9ccde937f5d38240a916133ba31fa0ac64cc87a2b5f768",
+                    "size_bytes": 83886904
+                }
+            ]
+        },
+        {
             "id": "minicpm-v-4.7-1b-rk3572",
             "name": "MiniCPM-V-4.7-1B (RK3572 NPU)",
             "file_name": "llm-matrix8-w4.rknn",
-            "sha256": "4b925c0eb3fc2fb2d8e091c2df4d4c58feecd99ed9efa57270331f0c57614a74",
+            "sha256": "76c2dd506ebde83a80fc69a5ba278f359eef43d76435ecbda42f4a106af43f17",
             "quant": "w4a16",
             "format": "rknn3",
             "role": "vlm",
@@ -219,7 +276,7 @@
             "min_runtime": "v0.3.0",
             "hf_repo": "CamThink/MiniCPM-V-4.7-1B-RKNN3",
             "hf_file": "",
-            "size_bytes": 1652199544,
+            "size_bytes": 1387034880,
             "default_ctx": 512,
             "max_ctx": 512,
             "default_thinking": false,
@@ -227,26 +284,26 @@
             "temperature": 0.1,
             "top_p": 0.95,
             "top_k": 40,
-            "notes": "RK3572 NPU vision companion (VLM) · Parallel image analysis",
+            "notes": "RK3572 NPU vision companion (VLM) · rknn3-toolkit 1.2.0 · ~20 tok/s",
             "recommended": false,
             "files": [
                 {
                     "file_name": "llm-matrix8-w4.rknn",
                     "role": "model",
-                    "sha256": "4b925c0eb3fc2fb2d8e091c2df4d4c58feecd99ed9efa57270331f0c57614a74",
-                    "size_bytes": 4797256
+                    "sha256": "76c2dd506ebde83a80fc69a5ba278f359eef43d76435ecbda42f4a106af43f17",
+                    "size_bytes": 4193120
                 },
                 {
                     "file_name": "llm-matrix8-w4.weight",
                     "role": "weight",
-                    "sha256": "654a510e2aacce472db2f7a0914e0801077909b4c76770cae2e8dc297f137aef",
-                    "size_bytes": 780927488
+                    "sha256": "af0d2451d4ecf0a691225acab19b577ab152b056eee2b43ba2b0590546d96af1",
+                    "size_bytes": 504575488
                 },
                 {
                     "file_name": "mcv47-text.tokenizer.gguf",
                     "role": "tokenizer",
-                    "sha256": "ad03917aa3e1b1c9236b4d83c8e77200f5ebebb2cf620d5827b06ec39d0271d9",
-                    "size_bytes": 11928000
+                    "sha256": "9d2b740127542fc387556e0c065b7ae30d015a0b8e2cbbcfa2fc10315e3bdc19",
+                    "size_bytes": 10936368
                 },
                 {
                     "file_name": "mcv47-text.embed.bin",
@@ -257,20 +314,20 @@
                 {
                     "file_name": "llm-matrix8-w4.safetensors",
                     "role": "rope",
-                    "sha256": "9d3e9a246023d82773159dfef88b59131461a6ff7216d55bdb4c516513cdd2f1",
+                    "sha256": "30d1296922081aa976d731ce6eb3479c8a9751b84da491104ef9daf18308ad17",
                     "size_bytes": 131488
                 },
                 {
                     "file_name": "vision-native-w4.rknn",
                     "role": "vision",
-                    "sha256": "631c46659fe6fe200242b2bba5df41e07e4dd60da50d6e3b180bd0750b97993c",
-                    "size_bytes": 5664208
+                    "sha256": "3ebab9d9b8497622cd2a4f8c898ffa0ea9e2da989b38e1c4e7ca3116887ace50",
+                    "size_bytes": 5289936
                 },
                 {
                     "file_name": "vision-native-w4.weight",
                     "role": "vision_weight",
-                    "sha256": "a31a5225e41ff6d0071f8647a9ac9a253758932e95bd07d5c03141a3c25af34e",
-                    "size_bytes": 340654592
+                    "sha256": "1180c641a95aa1caadb13cbc35083330bdfeb7ef497a6b0c6726e257b4c1916d",
+                    "size_bytes": 353811968
                 }
             ]
         }
