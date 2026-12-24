@@ -719,6 +719,12 @@ static void test_plan_prefill_chunks() {
     TEST_ASSERT(s[15].offset == 61440 && s[15].count == 4060 && !s[15].prefill_only);
     TEST_ASSERT(total + s[15].count == 65500);
   }
+
+  // 7) final_slice_keep_history regression tests
+  TEST_ASSERT(final_slice_keep_history(0, false, false) == 0);
+  TEST_ASSERT(final_slice_keep_history(0, false, true) == 1);
+  TEST_ASSERT(final_slice_keep_history(1, false, false) == 1);
+  TEST_ASSERT(final_slice_keep_history(0, true, false) == 1);
 }
 
 int main() {

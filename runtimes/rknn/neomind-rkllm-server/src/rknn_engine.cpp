@@ -2161,6 +2161,7 @@ GenerateStats RknnEngine::generate(const PreparedRequest& prep, const EngineCall
   int ret = RKNN3_SUCCESS;
   int fed_tokens = 0;
   bool aborted_mid_prefill = false;
+  bool had_prior_prefill_chunks = false;
   for (const auto& sl : prefill_slices) {
     if (shutting_down_.load(std::memory_order_relaxed) ||
         (run.is_aborted && run.is_aborted())) {
@@ -2171,6 +2172,7 @@ GenerateStats RknnEngine::generate(const PreparedRequest& prep, const EngineCall
     rknn3_llm_input slice_in = make_input(sl.offset, sl.count);
     rknn3_llm_infer_param slice_infer{};
     if (sl.prefill_only) {
+      had_prior_prefill_chunks = true;
       slice_infer.keep_history = 1;
       slice_infer.max_new_tokens = 1;
       slice_infer.prefill_only = true;
@@ -2186,7 +2188,9 @@ GenerateStats RknnEngine::generate(const PreparedRequest& prep, const EngineCall
         cb.on_prefill_progress(fed_tokens, actual_feed_tokens);
       }
     } else {
-      slice_infer.keep_history = (plan.keep_history != 0 || can_phase2_close) ? 1 : 0;
+      const bool has_prior_prefill_chunks = (fed_tokens > 0);
+      slice_infer.keep_history = final_slice_keep_history(
+          plan.keep_history, can_phase2_close, has_prior_prefill_chunks);
       slice_infer.max_new_tokens = sopts.max_new_tokens;
       run.prefill_only_chunk = false;
       ret = rknn3_session_run(sess_, &slice_in, 1, &slice_infer);
@@ -2230,6 +2234,10 @@ GenerateStats RknnEngine::generate(const PreparedRequest& prep, const EngineCall
       infer2.max_new_tokens = phase2_max;
       ret = rknn3_session_run(sess_, &close_in, 1, &infer2);
     }
+  }
+
+  if (plan.keep_history == 0 && had_prior_prefill_chunks) {
+    rknn3_session_clear_kvcache(sess_, RKNN3_KVCACHE_CLEAR_ALL, nullptr);
   }
 
   int64_t end_us = now_us();

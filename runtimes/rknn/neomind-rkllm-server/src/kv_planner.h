@@ -168,6 +168,16 @@ struct PrefillSlice {
   bool prefill_only = false;
 };
 
+// Final slice of a multi-chunk prefill MUST pass keep_history=1 so the RKNN3
+// session retains the KV cache populated by earlier prefill_only chunks even
+// when the request itself is uncached (plan_keep_history == 0).
+inline int final_slice_keep_history(
+    int plan_keep_history,
+    bool can_phase2_close,
+    bool has_prior_prefill_chunks) {
+  return (plan_keep_history != 0 || can_phase2_close || has_prior_prefill_chunks) ? 1 : 0;
+}
+
 inline std::vector<PrefillSlice> plan_prefill_chunks(
     int total_feed,
     int max_chunk_tokens,
