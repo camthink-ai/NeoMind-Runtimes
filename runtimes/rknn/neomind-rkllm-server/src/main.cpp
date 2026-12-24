@@ -3,6 +3,7 @@
 // Commercial use on non-CamThink hardware requires written authorization from CamThink.
 #include <algorithm>
 #include <cctype>
+#include <cmath>
 #include <csignal>
 #include <cstdio>
 #include <cstdlib>
@@ -34,6 +35,9 @@ void print_usage(const char* prog) {
                "Usage: %s --model <file.rknn> --weight <file.weight> --tokenizer <file.gguf> "
                "--embed <file.bin> [--rope <file.safetensors>] [--vision <vit.rknn>] [options]\n"
                "  --device-id <id>          RKNN3 device ID or 'native' (default: 0001:11:00.0)\n"
+               "  --mode <chat|decision>    Server mode: chat (default) or SystemOne decision\n"
+               "  --decision-temp <f>       Default calibration temperature in decision mode (default: 1.5)\n"
+               "  --keep-vision on|off      Keep vision model resident in decision mode (default: off)\n"
                "  --core-mask <hex>         NPU core mask (default: 0xff, or 0x1 on native)\n"
                "  --vision, --mmproj <file> Optional RKNN3 vision encoder model\n"
                "  --vision-weight <file>    Optional RKNN3 vision encoder weight file\n"
@@ -246,6 +250,21 @@ int main(int argc, char** argv) {
       cfg.logits_name = need_val(arg.c_str());
     } else if (arg == "--device-id") {
       cfg.device_id = need_val(arg.c_str());
+    } else if (arg == "--mode") {
+      cfg.mode = need_val(arg.c_str());
+      if (cfg.mode != "chat" && cfg.mode != "decision") {
+        std::fprintf(stderr, "invalid --mode '%s' (expected chat|decision)\n", cfg.mode.c_str());
+        return 2;
+      }
+    } else if (arg == "--decision-temp") {
+      cfg.decision_temp = std::strtof(need_val(arg.c_str()), nullptr);
+      if (!(cfg.decision_temp > 0.0f) || !std::isfinite(cfg.decision_temp)) {
+        std::fprintf(stderr, "invalid --decision-temp (expected finite float > 0)\n");
+        return 2;
+      }
+    } else if (arg == "--keep-vision") {
+      std::string v = need_val(arg.c_str());
+      cfg.keep_vision = (v == "on" || v == "1" || v == "true");
     } else if (arg == "--core-mask") {
       cfg.core_mask = static_cast<uint32_t>(std::strtoul(need_val(arg.c_str()), nullptr, 0));
       cfg.core_mask_explicit = true;

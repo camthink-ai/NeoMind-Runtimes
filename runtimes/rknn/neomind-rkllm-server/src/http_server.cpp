@@ -68,6 +68,27 @@ void send_json_response(
   write_all(fd, s.data(), s.size());
 }
 
+void send_ordered_json_response(
+    int fd,
+    int status,
+    const std::string& status_text,
+    const nlohmann::ordered_json& body,
+    bool keep_alive = false) {
+  std::string s = body.dump();
+  char hdr[512];
+  const char* conn_hdr = keep_alive ? "Connection: keep-alive\r\nKeep-Alive: timeout=30\r\n" : "Connection: close\r\n";
+  int hlen = std::snprintf(
+      hdr, sizeof(hdr),
+      "HTTP/1.1 %d %s\r\nContent-Type: application/json; charset=utf-8\r\n"
+      "Access-Control-Allow-Origin: *\r\n"
+      "Access-Control-Allow-Headers: *\r\n"
+      "Access-Control-Allow-Methods: GET, POST, OPTIONS\r\n"
+      "Content-Length: %zu\r\n%s\r\n",
+      status, status_text.c_str(), s.size(), conn_hdr);
+  write_all(fd, hdr, static_cast<size_t>(hlen));
+  write_all(fd, s.data(), s.size());
+}
+
 void send_no_content_response(int fd, bool keep_alive = false) {
   std::string hdr = std::string(
       "HTTP/1.1 204 No Content\r\n"
@@ -526,6 +547,12 @@ void HttpServer::handle_client(int client_fd) {
           {"n_embd", engine_.embed_dim()},
           {"modalities", {{"vision", engine_.has_vision()}, {"audio", engine_.has_audio()}}},
       };
+      nlohmann::json input_modalities = engine_.has_vision()
+                                            ? nlohmann::json::array({"text", "image"})
+                                            : nlohmann::json::array({"text"});
+      nlohmann::json output_modalities = engine_.is_decision_mode()
+                                             ? nlohmann::json::array({"decisions"})
+                                             : nlohmann::json::array({"text"});
       nlohmann::json resp = {
           {"object", "list"},
           {"models", {{{"name", cfg_.model_alias}, {"model", cfg_.model_alias}}}},
@@ -535,6 +562,11 @@ void HttpServer::handle_client(int client_fd) {
                {"object", "model"},
                {"created", created},
                {"owned_by", "llamacpp"},
+               {"architecture",
+                {
+                    {"input_modalities", input_modalities},
+                    {"output_modalities", output_modalities},
+                }},
                {"meta", model_meta},
            }}},
       };
@@ -548,6 +580,7 @@ void HttpServer::handle_client(int client_fd) {
       nlohmann::json props = {
           {"version", kServerVersion},
           {"runtime", "rknn3"},
+          {"mode", engine_.is_decision_mode() ? "decision" : "chat"},
           {"build_info", std::string("neomind-rkllm-server ") + kServerVersion + " (rknn3)"},
           {"default_generation_settings",
            {
@@ -568,11 +601,11 @@ void HttpServer::handle_client(int client_fd) {
           {"modalities", {{"vision", engine_.has_vision()}, {"audio", engine_.has_audio()}}},
           {"chat_template_caps",
            {
-               {"supports_tools", true},
-               {"supports_tool_calls", true},
-               {"supports_parallel_tool_calls", true},
+               {"supports_tools", !engine_.is_decision_mode()},
+               {"supports_tool_calls", !engine_.is_decision_mode()},
+               {"supports_parallel_tool_calls", !engine_.is_decision_mode()},
                {"supports_system_role", true},
-               {"supports_thinking", supports_thinking},
+               {"supports_thinking", !engine_.is_decision_mode() && supports_thinking},
            }},
       };
       send_json_response(client_fd, 200, "OK", props, reply_keep_alive);
@@ -658,8 +691,52 @@ void HttpServer::handle_client(int client_fd) {
       continue;
     }
 
+    if (method == "POST" && path == "/v1/systemone") {
+      if (!engine_.is_decision_mode()) {
+        send_error_response(client_fd, 501, "Not Implemented", "unsupported_endpoint",
+                            "Server is not running in decision mode", reply_keep_alive);
+        if (!reply_keep_alive) return;
+        continue;
+      }
+      nlohmann::ordered_json sj;
+      try {
+        // Use ordered_json so choice/score option order matches prompt symbols (A, B, C...).
+        sj = nlohmann::ordered_json::parse(body);
+      } catch (const std::exception& e) {
+        send_error_response(client_fd, 400, "Bad Request", "invalid_request_error",
+                            std::string("invalid JSON: ") + e.what(), reply_keep_alive);
+        if (!reply_keep_alive) return;
+        continue;
+      }
+      auto abort_fn = [client_fd, this]() {
+        return !running_.load(std::memory_order_acquire) || is_socket_disconnected(client_fd);
+      };
+      DecisionRunResult dr = engine_.run_decision(sj, abort_fn);
+      if (dr.http_status == 200) {
+        send_ordered_json_response(client_fd, 200, "OK", dr.body, reply_keep_alive);
+      } else {
+        const char* status_text = (dr.http_status == 400)   ? "Bad Request"
+                                  : (dr.http_status == 503) ? "Service Unavailable"
+                                  : (dr.http_status == 499) ? "Client Closed Request"
+                                                            : "Internal Server Error";
+        const char* err_type = (dr.http_status == 400) ? "invalid_request_error" : "server_error";
+        send_error_response(client_fd, dr.http_status, status_text, err_type,
+                            dr.error, reply_keep_alive);
+      }
+      if (!reply_keep_alive) return;
+      continue;
+    }
+
     if (method != "POST" || (path != "/v1/chat/completions" && path != "/chat/completions")) {
       send_error_response(client_fd, 404, "Not Found", "not_found_error", "not found", reply_keep_alive);
+      if (!reply_keep_alive) return;
+      continue;
+    }
+
+    if (engine_.is_decision_mode()) {
+      send_error_response(client_fd, 400, "Bad Request", "invalid_request_error",
+                          "Decision-only server does not support chat completions; use POST /v1/systemone",
+                          reply_keep_alive);
       if (!reply_keep_alive) return;
       continue;
     }

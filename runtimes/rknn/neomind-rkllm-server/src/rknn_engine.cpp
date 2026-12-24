@@ -6,6 +6,7 @@
 #include <algorithm>
 #include <cctype>
 #include <chrono>
+#include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -27,6 +28,7 @@
 #define STBI_NO_FAILURE_STRINGS
 #include "stb_image.h"
 #include "chat_prompt.h"
+#include "decision_prompt.h"
 #include "rep_guard.h"
 
 namespace neomind_rkllm {
@@ -111,6 +113,18 @@ RknnEngine::~RknnEngine() {
 }
 
 void RknnEngine::shutdown() {
+  release_decision_vision();
+  if (has_decision_output_tensor_) {
+    if (decision_output_tensor_.mem && ctx_) {
+      rknn3_destroy_mem(ctx_, decision_output_tensor_.mem);
+      decision_output_tensor_.mem = nullptr;
+    }
+    if (decision_output_tensor_.attr) {
+      std::free(decision_output_tensor_.attr);
+      decision_output_tensor_.attr = nullptr;
+    }
+    has_decision_output_tensor_ = false;
+  }
   if (vision_inputs_) {
     for (int i = 0; i < n_vision_inputs_; ++i) {
       if (vision_inputs_[i].mem && vision_ctx_) {
@@ -217,20 +231,28 @@ int RknnEngine::load_embedding(const std::string& path) {
   void* mapped = mmap(nullptr, embed_size_, PROT_READ, MAP_PRIVATE, embed_fd_, 0);
   if (mapped != MAP_FAILED) {
     embed_map_ = mapped;
-    const size_t avail = read_mem_available_bytes();
-    const bool warm = (avail / 3u >= embed_size_);
-    madvise(embed_map_, embed_size_, warm ? MADV_WILLNEED : MADV_RANDOM);
-    size_t hot_bytes = 0;
-    if (!warm && avail >= 256ULL * 1024ULL * 1024ULL) {
-      hot_bytes = std::min(embed_size_, std::min<size_t>(64ULL << 20, avail / 12u));
-      hot_bytes &= ~size_t(4095);
-      if (hot_bytes > 0) {
-        madvise(embed_map_, hot_bytes, MADV_WILLNEED);
+    if (is_decision_mode()) {
+      // Never pre-warm the full embedding table in decision mode: on 4 GB hosts
+      // (e.g. RK3572), demand-paging avoids pushing embed.bin (~485 MB) into RSS.
+      madvise(embed_map_, embed_size_, MADV_RANDOM);
+      std::fprintf(stderr, "[engine] embed mmap (decision mode) bytes=%zu madvise=RANDOM\n",
+                   embed_size_);
+    } else {
+      const size_t avail = read_mem_available_bytes();
+      const bool warm = (avail / 3u >= embed_size_);
+      madvise(embed_map_, embed_size_, warm ? MADV_WILLNEED : MADV_RANDOM);
+      size_t hot_bytes = 0;
+      if (!warm && avail >= 256ULL * 1024ULL * 1024ULL) {
+        hot_bytes = std::min(embed_size_, std::min<size_t>(64ULL << 20, avail / 12u));
+        hot_bytes &= ~size_t(4095);
+        if (hot_bytes > 0) {
+          madvise(embed_map_, hot_bytes, MADV_WILLNEED);
+        }
       }
+      std::fprintf(stderr, "[engine] embed mmap bytes=%zu mem_avail_mb=%zu madvise=%s hot_warm_mb=%zu\n",
+                   embed_size_, avail / (1024u * 1024u), warm ? "WILLNEED" : "RANDOM",
+                   hot_bytes / (1024u * 1024u));
     }
-    std::fprintf(stderr, "[engine] embed mmap bytes=%zu mem_avail_mb=%zu madvise=%s hot_warm_mb=%zu\n",
-                 embed_size_, avail / (1024u * 1024u), warm ? "WILLNEED" : "RANDOM",
-                 hot_bytes / (1024u * 1024u));
   } else {
     embed_map_ = nullptr;
     std::fprintf(stderr, "[engine] mmap embed failed, falling back to pread: %s\n", path.c_str());
@@ -703,7 +725,7 @@ int RknnEngine::init(const ServerConfig& cfg) {
     return ret;
   }
 
-  if (!cfg_.vision_path.empty()) {
+  if (!cfg_.vision_path.empty() && !is_decision_mode()) {
     ret = init_vision_model(cfg_, use_native_device_,
                             use_native_device_ ? nullptr : resolved_device_id_.c_str());
     if (ret != 0) {
@@ -715,14 +737,14 @@ int RknnEngine::init(const ServerConfig& cfg) {
   rknn3_config rc{};
   llm_core_mask_ = (use_native_device_ && !cfg_.core_mask_explicit) ? 0x1u : cfg_.core_mask;
   rc.run_core_mask = llm_core_mask_;
-  rc.user_mem_internal = cfg_.vision_path.empty() ? 0 : 1;
+  rc.user_mem_internal = (cfg_.vision_path.empty() || is_decision_mode()) ? 0 : 1;
   ret = rknn3_model_init(ctx_, &rc);
   if (ret != RKNN3_SUCCESS) {
     std::fprintf(stderr, "[engine] rknn3_model_init failed ret=%d\n", ret);
     return ret;
   }
 
-  if (!cfg_.vision_path.empty()) {
+  if (!cfg_.vision_path.empty() && !is_decision_mode()) {
     ret = init_internal_share();
     if (ret != 0) {
       std::fprintf(stderr, "[engine] init_internal_share failed ret=%d\n", ret);
@@ -943,6 +965,10 @@ int RknnEngine::init(const ServerConfig& cfg) {
     return -1;
   }
   std::fprintf(stderr, "[engine] embed_dim=%d mmap_bytes=%zu\n", embedding_dim_, embed_size_);
+
+  if (is_decision_mode()) {
+    return init_decision_mode();
+  }
 
   rknn3_llm_param params{};
   params.logits_name = const_cast<char*>(detected_logits_name_.c_str());
@@ -2404,6 +2430,560 @@ GenerateStats RknnEngine::generate(const PreparedRequest& prep, const EngineCall
 
   release_gate();
   return stats;
+}
+
+int RknnEngine::init_decision_mode() {
+  rknn3_input_output_num io_num{};
+  int ret = rknn3_query(ctx_, RKNN3_QUERY_IN_OUT_NUM, &io_num, sizeof(io_num));
+  if (ret != RKNN3_SUCCESS || io_num.n_output < 1) {
+    std::fprintf(stderr, "[decision] RKNN3_QUERY_IN_OUT_NUM failed ret=%d out=%u\n",
+                 ret, io_num.n_output);
+    return ret != RKNN3_SUCCESS ? ret : -1;
+  }
+
+  rknn3_tensor_attr out_attr{};
+  out_attr.index = 0;
+  ret = rknn3_query(ctx_, RKNN3_QUERY_OUTPUT_ATTR, &out_attr, sizeof(out_attr));
+  if (ret != RKNN3_SUCCESS) {
+    std::fprintf(stderr, "[decision] RKNN3_QUERY_OUTPUT_ATTR[0] failed ret=%d\n", ret);
+    return ret;
+  }
+  if (out_attr.n_elems != kMaxDecisionOptions) {
+    std::fprintf(stderr, "[decision] unexpected output n_elems=%u (expected %zu)\n",
+                 out_attr.n_elems, kMaxDecisionOptions);
+    return -1;
+  }
+  detected_logits_name_ = out_attr.name;
+
+  decision_output_tensor_.attr =
+      static_cast<rknn3_tensor_attr*>(std::calloc(1, sizeof(rknn3_tensor_attr)));
+  *decision_output_tensor_.attr = out_attr;
+  decision_output_tensor_.mem = rknn3_create_mem(
+      ctx_, out_attr.aligned_size, out_attr.core_id, RKNN3_FLAG_MEMORY_CACHEABLE);
+  if (!decision_output_tensor_.mem) {
+    std::free(decision_output_tensor_.attr);
+    decision_output_tensor_.attr = nullptr;
+    std::fprintf(stderr, "[decision] rknn3_create_mem output failed\n");
+    return -1;
+  }
+  has_decision_output_tensor_ = true;
+
+  int32_t marker_tok = -1;
+  if (tokenizer_->Tokenize("<decision>", 10, &marker_tok, 1) != 1 || marker_tok < 0) {
+    std::fprintf(stderr, "[decision] tokenizer failed to map '<decision>' to a single token\n");
+    return -1;
+  }
+  decision_token_id_ = marker_tok;
+
+  // Validate optional Vision files without loading them into RAM unless --keep-vision on.
+  if (!cfg_.vision_path.empty()) {
+    if (access(cfg_.vision_path.c_str(), R_OK) != 0) {
+      std::fprintf(stderr, "[decision] vision model unreadable: %s\n", cfg_.vision_path.c_str());
+      return -1;
+    }
+    if (!cfg_.vision_weight_path.empty() && access(cfg_.vision_weight_path.c_str(), R_OK) != 0) {
+      std::fprintf(stderr, "[decision] vision weight unreadable: %s\n",
+                   cfg_.vision_weight_path.c_str());
+      return -1;
+    }
+    has_vision_ = true;
+    if (cfg_.keep_vision) {
+      ret = load_decision_vision();
+      if (ret != 0) {
+        return ret;
+      }
+    }
+  }
+
+  uses_chatml_ = true;
+  std::fprintf(stderr,
+               "[decision] ready alias=%s device=%s core_mask=0x%x ctx=%d dim=%d "
+               "decision_token=%d logits=%s temp=%.3f vision=%s keep_vision=%s\n",
+               cfg_.model_alias.c_str(), resolved_device_id_.c_str(), llm_core_mask_,
+               max_ctx_, embedding_dim_, decision_token_id_, detected_logits_name_.c_str(),
+               cfg_.decision_temp, has_vision_ ? "yes" : "no", cfg_.keep_vision ? "yes" : "no");
+  return 0;
+}
+
+int RknnEngine::load_decision_vision() {
+  if (decision_vision_loaded_ && vision_ctx_) {
+    return 0;
+  }
+  rknn3_init_extend ext{};
+  char dev_buf[RKNN3_MAX_DEV_LEN]{};
+  rknn3_init_extend* ext_ptr = nullptr;
+  if (!use_native_device_ && !resolved_device_id_.empty()) {
+    std::strncpy(dev_buf, resolved_device_id_.c_str(), sizeof(dev_buf) - 1);
+    ext.device_id = dev_buf;
+    ext_ptr = &ext;
+  }
+  int ret = rknn3_init(&vision_ctx_, ext_ptr);
+  if (ret != RKNN3_SUCCESS) {
+    std::fprintf(stderr, "[decision-vision] rknn3_init failed ret=%d\n", ret);
+    vision_ctx_ = 0;
+    return ret;
+  }
+  const char* vweight = cfg_.vision_weight_path.empty() ? nullptr : cfg_.vision_weight_path.c_str();
+  ret = rknn3_load_model_from_path(vision_ctx_, cfg_.vision_path.c_str(), vweight);
+  if (ret != RKNN3_SUCCESS) {
+    std::fprintf(stderr, "[decision-vision] load failed ret=%d\n", ret);
+    release_decision_vision();
+    return ret;
+  }
+  rknn3_config vrc{};
+  uint32_t vmask = cfg_.vision_core_mask;
+  if (vmask == 0) {
+    vmask = use_native_device_ ? 0x1u : cfg_.core_mask;
+  }
+  vision_core_mask_ = vmask;
+  vrc.run_core_mask = vmask;
+  vrc.user_mem_internal = 0;  // Independent lifecycle for on-demand load/release.
+  ret = rknn3_model_init(vision_ctx_, &vrc);
+  if (ret != RKNN3_SUCCESS) {
+    std::fprintf(stderr, "[decision-vision] model_init failed ret=%d\n", ret);
+    release_decision_vision();
+    return ret;
+  }
+  ret = init_vision_io();
+  if (ret != 0) {
+    std::fprintf(stderr, "[decision-vision] init_vision_io failed ret=%d\n", ret);
+    release_decision_vision();
+    return ret;
+  }
+  decision_vision_loaded_ = true;
+  return 0;
+}
+
+void RknnEngine::release_decision_vision() {
+  if (!vision_ctx_ && !vision_inputs_ && !vision_outputs_) {
+    decision_vision_loaded_ = false;
+    return;
+  }
+  if (vision_inputs_) {
+    for (int i = 0; i < n_vision_inputs_; ++i) {
+      if (vision_inputs_[i].mem && vision_ctx_) {
+        rknn3_destroy_mem(vision_ctx_, vision_inputs_[i].mem);
+      }
+      std::free(vision_inputs_[i].attr);
+    }
+    std::free(vision_inputs_);
+    vision_inputs_ = nullptr;
+    n_vision_inputs_ = 0;
+  }
+  if (vision_outputs_) {
+    for (int i = 0; i < n_vision_outputs_; ++i) {
+      if (vision_outputs_[i].mem && vision_ctx_) {
+        rknn3_destroy_mem(vision_ctx_, vision_outputs_[i].mem);
+      }
+      std::free(vision_outputs_[i].attr);
+    }
+    std::free(vision_outputs_);
+    vision_outputs_ = nullptr;
+    n_vision_outputs_ = 0;
+  }
+  if (vision_ctx_) {
+    rknn3_destroy(vision_ctx_);
+    vision_ctx_ = 0;
+  }
+  decision_vision_loaded_ = false;
+  // Preserve `has_vision_ = true` when vision model files remain configured on disk.
+  if (!cfg_.vision_path.empty() && is_decision_mode()) {
+    has_vision_ = true;
+  }
+}
+
+int RknnEngine::cb_decision_output(
+    void* ud,
+    rknn3_tensor* out_tensors,
+    uint32_t n_out,
+    LLMOutputCallbackState state) {
+  auto* self = static_cast<RknnEngine*>(ud);
+  if (state != RKLLM_OUTPUT_CALLBACK_PREFILL_FINISHED) {
+    return 0;
+  }
+  if (n_out != 1 || !out_tensors || !out_tensors[0].attr || !out_tensors[0].mem ||
+      out_tensors[0].attr->n_elems != kMaxDecisionOptions) {
+    self->decision_callback_error_ = true;
+    return -1;
+  }
+  for (size_t i = 0; i < kMaxDecisionOptions; ++i) {
+    float v = 0.0f;
+    if (out_tensors[0].attr->dtype == RKNN3_TENSOR_FLOAT16) {
+      v = fp16_to_fp32(static_cast<const float16*>(out_tensors[0].mem->virt_addr)[i]);
+    } else if (out_tensors[0].attr->dtype == RKNN3_TENSOR_FLOAT32) {
+      v = static_cast<const float*>(out_tensors[0].mem->virt_addr)[i];
+    } else {
+      self->decision_callback_error_ = true;
+      return -1;
+    }
+    if (!std::isfinite(v)) {
+      self->decision_callback_error_ = true;
+      return -1;
+    }
+    self->decision_logits_[i] = v;
+  }
+  self->decision_received_ = true;
+  return 0;
+}
+
+int RknnEngine::cb_decision_result(void* ud, RKLLMResult* result, LLMCallState state) {
+  (void)result;
+  if (state == RKLLM_RUN_ERROR) {
+    static_cast<RknnEngine*>(ud)->decision_callback_error_ = true;
+  }
+  return 0;
+}
+
+DecisionRunResult RknnEngine::run_decision(
+    const nlohmann::ordered_json& req_body,
+    const std::function<bool()>& is_aborted) {
+  DecisionRunResult res;
+  if (!is_decision_mode()) {
+    res.http_status = 501;
+    res.error = "server is not running in decision mode";
+    return res;
+  }
+
+  const int64_t t_start_us = now_us();
+  ParsedDecisionRequest parsed;
+  std::string err;
+  if (!parse_systemone_request(req_body, cfg_.decision_temp, parsed, err)) {
+    res.http_status = 400;
+    res.error = std::move(err);
+    return res;
+  }
+  if (!parsed.image_data_urls.empty() && !has_vision_) {
+    res.http_status = 400;
+    res.error = "vision model not configured on this decision server";
+    return res;
+  }
+
+  // Decode base64 images on CPU before acquiring the NPU gate.
+  struct RawDecodedImage {
+    int w = 0;
+    int h = 0;
+    unsigned char* pixels = nullptr;
+    RawDecodedImage() = default;
+    RawDecodedImage(const RawDecodedImage&) = delete;
+    RawDecodedImage& operator=(const RawDecodedImage&) = delete;
+    RawDecodedImage(RawDecodedImage&& o) noexcept : w(o.w), h(o.h), pixels(o.pixels) {
+      o.pixels = nullptr;
+    }
+    RawDecodedImage& operator=(RawDecodedImage&& o) noexcept {
+      if (this != &o) {
+        if (pixels) stbi_image_free(pixels);
+        w = o.w;
+        h = o.h;
+        pixels = o.pixels;
+        o.pixels = nullptr;
+      }
+      return *this;
+    }
+    ~RawDecodedImage() {
+      if (pixels) stbi_image_free(pixels);
+    }
+  };
+  std::vector<RawDecodedImage> decoded_images;
+  decoded_images.reserve(parsed.image_data_urls.size());
+  for (const auto& img_url : parsed.image_data_urls) {
+    std::vector<uint8_t> encoded;
+    if (!base64_decode(img_url, encoded)) {
+      res.http_status = 400;
+      res.error = "failed to decode base64 image payload";
+      return res;
+    }
+    int iw = 0, ih = 0, ich = 0;
+    if (!stbi_info_from_memory(encoded.data(), static_cast<int>(encoded.size()), &iw, &ih, &ich) ||
+        iw <= 0 || ih <= 0) {
+      res.http_status = 400;
+      res.error = "invalid image payload (unsupported or corrupt)";
+      return res;
+    }
+    if (static_cast<int64_t>(iw) * static_cast<int64_t>(ih) > cfg_.max_image_pixels) {
+      res.http_status = 400;
+      res.error = "image resolution exceeds max allowed pixel budget";
+      return res;
+    }
+    unsigned char* pixels =
+        stbi_load_from_memory(encoded.data(), static_cast<int>(encoded.size()), &iw, &ih, &ich, 3);
+    if (!pixels || iw <= 0 || ih <= 0) {
+      if (pixels) stbi_image_free(pixels);
+      res.http_status = 400;
+      res.error = "failed to decode image pixels";
+      return res;
+    }
+    RawDecodedImage raw;
+    raw.w = iw;
+    raw.h = ih;
+    raw.pixels = pixels;
+    decoded_images.push_back(std::move(raw));
+  }
+
+  if (shutting_down_.load(std::memory_order_acquire)) {
+    res.http_status = 503;
+    res.error = "server is shutting down";
+    return res;
+  }
+  if (queue_depth_.fetch_add(1, std::memory_order_acq_rel) >= cfg_.max_queue) {
+    queue_depth_.fetch_sub(1, std::memory_order_acq_rel);
+    res.http_status = 503;
+    res.error = "server busy: request queue full";
+    return res;
+  }
+
+  std::unique_lock<std::mutex> lk(gate_mu_);
+  const uint64_t my_ticket = next_ticket_++;
+  wait_queue_.push_back(my_ticket);
+  bool cancelled_waiting = false;
+  while ((engine_busy_ || wait_queue_.front() != my_ticket) &&
+         !shutting_down_.load(std::memory_order_acquire)) {
+    if (is_aborted && is_aborted()) {
+      cancelled_waiting = true;
+      break;
+    }
+    gate_cv_.wait_for(lk, std::chrono::milliseconds(50));
+  }
+  if (cancelled_waiting || shutting_down_.load(std::memory_order_acquire)) {
+    wait_queue_.erase(std::remove(wait_queue_.begin(), wait_queue_.end(), my_ticket),
+                      wait_queue_.end());
+    queue_depth_.fetch_sub(1, std::memory_order_acq_rel);
+    lk.unlock();
+    gate_cv_.notify_all();
+    res.http_status = shutting_down_.load(std::memory_order_acquire) ? 503 : 499;
+    res.error = shutting_down_.load(std::memory_order_acquire) ? "server shutting down"
+                                                               : "client disconnected";
+    return res;
+  }
+  wait_queue_.pop_front();
+  engine_busy_ = true;
+  is_busy_flag_.store(true, std::memory_order_relaxed);
+  lk.unlock();
+
+  auto release_gate = [&]() {
+    std::lock_guard<std::mutex> glk(gate_mu_);
+    engine_busy_ = false;
+    is_busy_flag_.store(false, std::memory_order_relaxed);
+    queue_depth_.fetch_sub(1, std::memory_order_acq_rel);
+    gate_cv_.notify_all();
+  };
+
+  double vision_load_ms = 0.0;
+  double vision_run_ms = 0.0;
+  double prefill_ms = 0.0;
+  std::vector<float16> all_img_embeds;
+
+  if (!decoded_images.empty()) {
+    const int64_t tv0 = now_us();
+    const bool was_loaded = decision_vision_loaded_;
+    if (load_decision_vision() != 0) {
+      release_gate();
+      res.http_status = 500;
+      res.error = "failed to load vision model";
+      return res;
+    }
+    if (!was_loaded) {
+      vision_load_ms = static_cast<double>(now_us() - tv0) / 1000.0;
+    }
+    if (static_cast<int>(vision_embed_dim_) != embedding_dim_) {
+      if (!cfg_.keep_vision) release_decision_vision();
+      release_gate();
+      res.http_status = 500;
+      res.error = "vision embedding dim does not match llm embedding dim";
+      return res;
+    }
+    const int64_t tvr0 = now_us();
+    all_img_embeds.reserve(decoded_images.size() * vision_output_elems_);
+    for (const auto& raw : decoded_images) {
+      PreparedImage pimg;
+      pimg.orig_w = raw.w;
+      pimg.orig_h = raw.h;
+      pimg.rgb.resize(static_cast<size_t>(vision_w_) * static_cast<size_t>(vision_h_) * 3u);
+      resize_rgb_bilinear(raw.pixels, raw.w, raw.h, pimg.rgb.data(), vision_w_, vision_h_);
+      if (encode_prepared_image(pimg, all_img_embeds) != 0) {
+        if (!cfg_.keep_vision) release_decision_vision();
+        release_gate();
+        res.http_status = 500;
+        res.error = "failed to encode decision image";
+        return res;
+      }
+    }
+    vision_run_ms = static_cast<double>(now_us() - tvr0) / 1000.0;
+    if (!cfg_.keep_vision) {
+      release_decision_vision();
+    }
+  }
+
+  std::string prompt;
+  if (!build_intern_decision_prompt(parsed, static_cast<uint32_t>(vision_n_tokens_), prompt, err)) {
+    release_gate();
+    res.http_status = 400;
+    res.error = std::move(err);
+    return res;
+  }
+
+  std::vector<int32_t> tokens(static_cast<size_t>(max_ctx_), 0);
+  int count = 0;
+  {
+    std::lock_guard<std::mutex> tlk(tok_mu_);
+    count = tokenizer_->Tokenize(prompt.c_str(), static_cast<int32_t>(prompt.size()),
+                                 tokens.data(), max_ctx_);
+  }
+  if (count <= 0 || count > max_ctx_) {
+    release_gate();
+    res.http_status = 400;
+    res.error = "decision prompt exceeds max context length (" + std::to_string(max_ctx_) + ")";
+    return res;
+  }
+
+  std::vector<int> positions;
+  for (int i = 0; i < count; ++i) {
+    if (tokens[static_cast<size_t>(i)] == decision_token_id_) {
+      positions.push_back(i);
+    }
+  }
+  if (positions.size() != parsed.fields.size()) {
+    release_gate();
+    res.http_status = 500;
+    res.error = "decision token count mismatch (" + std::to_string(positions.size()) +
+                " != " + std::to_string(parsed.fields.size()) + ")";
+    return res;
+  }
+
+  nlohmann::ordered_json answers = nlohmann::ordered_json::object();
+  for (size_t fi = 0; fi < parsed.fields.size(); ++fi) {
+    if (is_aborted && is_aborted()) {
+      release_gate();
+      res.http_status = 499;
+      res.error = "client disconnected";
+      return res;
+    }
+
+    rknn3_llm_param params{};
+    params.logits_name = const_cast<char*>(detected_logits_name_.c_str());
+    params.max_context_len = max_ctx_;
+    params.vocab_info.vocab_size = vocab_size_;
+    params.vocab_info.n_special_bos_id = vocab_.n_special_bos_id;
+    params.vocab_info.n_special_eos_id = vocab_.n_special_eos_id;
+    std::memcpy(params.vocab_info.special_bos_id, vocab_.special_bos_id,
+                sizeof(vocab_.special_bos_id));
+    std::memcpy(params.vocab_info.special_eos_id, vocab_.special_eos_id,
+                sizeof(vocab_.special_eos_id));
+    params.sampling_param.temperature = 1.0f;
+    params.sampling_param.repeat_penalty = 1.0f;
+    params.sampling_param.top_k = 1;
+    params.sampling_param.top_p = 1.0f;
+
+    RKLLMCallback callbacks{};
+    callbacks.embed_callback = RknnEngine::cb_embed;
+    callbacks.embed_userdata = this;
+    callbacks.tokenizer_callback = RknnEngine::cb_tokenizer;
+    callbacks.tokenizer_userdata = this;
+    callbacks.output_callback = RknnEngine::cb_decision_output;
+    callbacks.output_userdata = this;
+    callbacks.output_tensors = &decision_output_tensor_;
+    callbacks.n_output_tensors = 1;
+    callbacks.result_callback = RknnEngine::cb_decision_result;
+    callbacks.result_userdata = this;
+
+    decision_received_ = false;
+    decision_callback_error_ = false;
+
+    const int64_t tf0 = now_us();
+    rknn3_session* s = rknn3_session_init(ctx_, &params, 1);
+    if (!s) {
+      release_gate();
+      res.http_status = 500;
+      res.error = "rknn3_session_init failed for decision field";
+      return res;
+    }
+    int ret = rknn3_session_set_callback(s, &callbacks);
+    if (ret != RKNN3_SUCCESS) {
+      rknn3_session_destroy(s);
+      release_gate();
+      res.http_status = 500;
+      res.error = "rknn3_session_set_callback failed ret=" + std::to_string(ret);
+      return res;
+    }
+
+    rknn3_llm_input input{};
+    if (!decoded_images.empty()) {
+      input.input_type = RKNN3_LLM_INPUT_MULTIMODAL;
+      input.multimodal_input.name = "input_embeds";
+      input.multimodal_input.tokens = tokens.data();
+      input.multimodal_input.n_tokens = positions[fi];
+      input.multimodal_input.image.image_embed = all_img_embeds.data();
+      input.multimodal_input.image.n_image = static_cast<int>(decoded_images.size());
+      input.multimodal_input.image.n_image_tokens = vision_n_tokens_;
+      input.multimodal_input.image.image_width = static_cast<uint32_t>(vision_w_);
+      input.multimodal_input.image.image_height = static_cast<uint32_t>(vision_h_);
+      input.multimodal_input.image.image_start = "<|vision_start|>";
+      input.multimodal_input.image.image_end = "<|vision_end|>";
+      input.multimodal_input.image.image_content = "<|image_pad|>";
+    } else {
+      input.input_type = RKNN3_LLM_INPUT_TOKEN;
+      input.llm_input.name = "input";
+      input.llm_input.tokens = tokens.data();
+      input.llm_input.n_tokens = positions[fi];
+    }
+
+    rknn3_llm_infer_param infer{};
+    infer.keep_history = 0;
+    infer.max_new_tokens = 1;
+    infer.prefill_only = true;
+    infer.disable_sampling = true;
+
+    ret = rknn3_session_run(s, &input, 1, &infer);
+    int destroy_ret = rknn3_session_destroy(s);
+    prefill_ms += static_cast<double>(now_us() - tf0) / 1000.0;
+
+    if (ret != RKNN3_SUCCESS || destroy_ret != RKNN3_SUCCESS ||
+        !decision_received_ || decision_callback_error_) {
+      release_gate();
+      res.http_status = 500;
+      res.error = "decision inference failed ret=" + std::to_string(ret);
+      return res;
+    }
+
+    nlohmann::ordered_json ans;
+    if (!build_systemone_answer(parsed.fields[fi], decision_logits_, parsed.temperature, ans, err)) {
+      release_gate();
+      res.http_status = 500;
+      res.error = std::move(err);
+      return res;
+    }
+    answers[parsed.fields[fi].key] = std::move(ans);
+  }
+
+  const uint64_t seq = ++decision_seq_;
+  const double total_ms = static_cast<double>(now_us() - t_start_us) / 1000.0;
+  std::fprintf(stderr,
+               "[sysone %llu] fields=%zu images=%zu tokens=%d temp=%.2f vis_load=%.1fms vis_run=%.1fms pf=%.1fms total=%.1fms\n",
+               static_cast<unsigned long long>(seq), parsed.fields.size(), decoded_images.size(),
+               count, parsed.temperature, vision_load_ms, vision_run_ms, prefill_ms, total_ms);
+
+#if defined(__linux__) && defined(__GLIBC__)
+  if (!decoded_images.empty() && !cfg_.keep_vision) {
+    malloc_trim(0);
+  }
+#endif
+
+  release_gate();
+
+  res.http_status = 200;
+  res.body = {
+      {"id", "sysone-rk-" + std::to_string(seq)},
+      {"model", cfg_.model_alias},
+      {"answers", std::move(answers)},
+      {"usage", {{"input_tokens", count}, {"output_tokens", 0}}},
+      {"timings",
+       {
+           {"vision_load_ms", vision_load_ms},
+           {"vision_run_ms", vision_run_ms},
+           {"prefill_ms", prefill_ms},
+           {"total_ms", total_ms},
+       }},
+  };
+  return res;
 }
 
 }  // namespace neomind_rkllm

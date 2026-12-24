@@ -105,6 +105,12 @@ struct PreparedRequest {
   std::vector<ReasoningTurnEntry> applied_reasoning_entries;
 };
 
+struct DecisionRunResult {
+  int http_status = 200;
+  std::string error;
+  nlohmann::ordered_json body;
+};
+
 struct EngineCallbacks {
   StreamCallbacks stream;
   std::function<void()> on_start;
@@ -132,6 +138,7 @@ class RknnEngine {
   const std::string& model_path() const { return cfg_.model_path; }
   bool has_vision() const { return has_vision_; }
   bool has_audio() const { return false; }
+  bool is_decision_mode() const { return cfg_.mode == "decision"; }
   bool has_think_tags() const { return has_think_tags_; }
   bool uses_chatml() const { return uses_chatml_; }
   bool is_busy() const { return is_busy_flag_.load(std::memory_order_relaxed); }
@@ -152,6 +159,9 @@ class RknnEngine {
   int prepare_request(const GenerateRequest& req, PreparedRequest& out, std::string& err) const;
   GenerateStats generate(const PreparedRequest& prep, const EngineCallbacks& cb);
   GenerateStats generate(const GenerateRequest& req, const EngineCallbacks& cb);
+  DecisionRunResult run_decision(
+      const nlohmann::ordered_json& req_body,
+      const std::function<bool()>& is_aborted);
 
  private:
   static int cb_result(void* ud, RKLLMResult* result, LLMCallState state);
@@ -160,6 +170,8 @@ class RknnEngine {
   static int cb_embed(void* ud, int32_t* tokens, uint64_t num_tokens, void* embed, uint64_t len);
   static int cb_output(void* ud, rknn3_tensor* out_tensors, uint32_t n_out, LLMOutputCallbackState state);
   static int cb_input(void* ud, rknn3_tensor* in_tensors, uint32_t n_in, LLMInputCallbackParam param);
+  static int cb_decision_output(void* ud, rknn3_tensor* out_tensors, uint32_t n_out, LLMOutputCallbackState state);
+  static int cb_decision_result(void* ud, RKLLMResult* result, LLMCallState state);
 
   int load_embedding(const std::string& path);
   int lookup_embed_row(int32_t tid, void* dst) const;
@@ -167,6 +179,9 @@ class RknnEngine {
   int init_vision_model(const ServerConfig& cfg, bool use_native, const char* device_id);
   int init_vision_io();
   int init_internal_share();
+  int init_decision_mode();
+  int load_decision_vision();
+  void release_decision_vision();
   int apply_callbacks(bool device_sampling);
   int encode_prepared_image(const PreparedImage& img, std::vector<float16>& out_embeds);
   std::vector<int32_t> tokenize_text_locked(const std::string& text) const;
@@ -267,6 +282,14 @@ class RknnEngine {
   bool resident_valid_ = false;
   std::atomic<bool> resident_valid_atomic_{false};
   int req_seq_ = 0;
+  uint64_t decision_seq_ = 0;
+  int32_t decision_token_id_ = -1;
+  rknn3_tensor decision_output_tensor_{};
+  bool has_decision_output_tensor_ = false;
+  float decision_logits_[62]{};
+  bool decision_received_ = false;
+  bool decision_callback_error_ = false;
+  bool decision_vision_loaded_ = false;
   ActiveReasoningCache reasoning_cache_;
   mutable std::mutex reasoning_mu_;
 

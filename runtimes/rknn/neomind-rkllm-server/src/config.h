@@ -8,7 +8,7 @@
 
 namespace neomind_rkllm {
 
-inline constexpr const char* kServerVersion = "0.5.5";
+inline constexpr const char* kServerVersion = "0.5.6";
 
 struct ServerConfig {
   std::string model_path;
@@ -19,6 +19,10 @@ struct ServerConfig {
   std::string vision_path;
   std::string vision_weight_path;
   std::string audio_path;
+
+  std::string mode = "chat";  // chat | decision
+  float decision_temp = 1.5f;
+  bool keep_vision = false;
 
   std::string device_id = "0001:11:00.0";
   uint32_t core_mask = 0xff;

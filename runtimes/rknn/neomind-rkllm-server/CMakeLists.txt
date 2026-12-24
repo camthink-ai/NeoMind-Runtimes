@@ -48,6 +48,7 @@ endif()
 
 add_library(neomind_rkllm_core STATIC
   src/chat_prompt.cpp
+  src/decision_prompt.cpp
   src/stream_parser.cpp
 )
 target_include_directories(neomind_rkllm_core PUBLIC
@@ -108,6 +109,17 @@ if(BUILD_TESTS)
   target_link_libraries(test_prompt_and_parser PRIVATE neomind_rkllm_core)
   target_compile_options(test_prompt_and_parser PRIVATE -O3 -Wall -Wextra)
   add_test(NAME test_prompt_and_parser COMMAND test_prompt_and_parser)
+
+  add_executable(test_decision_prompt
+    tests/test_decision_prompt.cpp
+  )
+  target_include_directories(test_decision_prompt PRIVATE
+    ${CMAKE_CURRENT_SOURCE_DIR}/src
+    ${JSON_INCLUDE_DIR}
+  )
+  target_link_libraries(test_decision_prompt PRIVATE neomind_rkllm_core)
+  target_compile_options(test_decision_prompt PRIVATE -O3 -Wall -Wextra)
+  add_test(NAME test_decision_prompt COMMAND test_decision_prompt)
 
   if(RKNN3_INCLUDE_DIR)
     add_executable(test_components
