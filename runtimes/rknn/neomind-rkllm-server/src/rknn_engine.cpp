@@ -2979,7 +2979,8 @@ DecisionRunResult RknnEngine::run_decision(
       }
 
       nlohmann::ordered_json ans;
-      if (!build_systemone_answer(parsed.fields[fi], decision_logits_, parsed.temperature, ans, err)) {
+      const DecisionAnswerOptions ans_opts{parsed.score_readout, parsed.abstain_below};
+      if (!build_systemone_answer(parsed.fields[fi], decision_logits_, parsed.temperature, ans, err, ans_opts)) {
         release_gate();
         res.http_status = 500;
         res.error = std::move(err);
@@ -3083,7 +3084,8 @@ DecisionRunResult RknnEngine::run_decision(
       }
 
       nlohmann::ordered_json ans;
-      if (!build_systemone_answer(parsed.fields[fi], decision_logits_, parsed.temperature, ans, err)) {
+      const DecisionAnswerOptions ans_opts{parsed.score_readout, parsed.abstain_below};
+      if (!build_systemone_answer(parsed.fields[fi], decision_logits_, parsed.temperature, ans, err, ans_opts)) {
         release_gate();
         res.http_status = 500;
         res.error = std::move(err);

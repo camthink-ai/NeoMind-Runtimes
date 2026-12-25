@@ -43,11 +43,19 @@ struct DecisionFieldSpec {
   std::vector<float> score_values;
 };
 
+struct DecisionAnswerOptions {
+  std::string score_readout = "mean";  // "mean" | "median" | "argmax"
+  float abstain_below = 0.0f;          // optional share in (0, 1] for choice abstention
+};
+
 struct ParsedDecisionRequest {
   nlohmann::ordered_json state;
   std::vector<DecisionFieldSpec> fields;
   std::vector<std::string> image_data_urls;
   float temperature = kDefaultDecisionTemp;
+  std::string score_readout = "mean";
+  float abstain_below = 0.0f;
+  int set_size = 0;
 };
 
 bool plan_decision_slices(
@@ -79,6 +87,7 @@ bool build_systemone_answer(
     const float* logits,
     float temperature,
     nlohmann::ordered_json& out_answer,
-    std::string& err);
+    std::string& err,
+    const DecisionAnswerOptions& opts = DecisionAnswerOptions{});
 
 }  // namespace neomind_rkllm

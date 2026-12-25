@@ -8,6 +8,7 @@
 
 #include "decision_prompt.h"
 
+using neomind_rkllm::DecisionAnswerOptions;
 using neomind_rkllm::DecisionPrefillSlice;
 using neomind_rkllm::ParsedDecisionRequest;
 using neomind_rkllm::build_intern_decision_prompt;
@@ -250,11 +251,103 @@ static void test_slices_aliases_and_default_temp() {
   assert(parsed.fields[3].options[2].second == "critical");
 }
 
+static void test_alignment_extensions_and_rejections() {
+  ParsedDecisionRequest parsed;
+  std::string err;
+
+  // Reject multiple: true with clear primitive list
+  ordered_json multi = ordered_json::parse(R"({
+    "state": "hi",
+    "questions": {
+      "tags": {"type": "choice", "multiple": true, "criteria": {"a": "A", "b": "B"}}
+    }
+  })");
+  assert(!parse_systemone_request(multi, 2.0f, parsed, err));
+  assert(err.find("supported primitives: noul, choice, score") != std::string::npos);
+
+  // Reject unsupported d1-only primitives with explicit message
+  for (const char* t : {"number", "box", "boxes"}) {
+    ordered_json bad = ordered_json::parse(
+        std::string(R"({"state":"hi","questions":{"q":{"type":")") + t + R"("}}})");
+    assert(!parse_systemone_request(bad, 2.0f, parsed, err));
+    assert(err.find("supported primitives: noul, choice, score") != std::string::npos);
+  }
+
+  // Reject null/missing state when no images are attached
+  ordered_json no_state = ordered_json::parse(R"({
+    "questions": {"q": {"type": "noul", "instructions": "yes?"}}
+  })");
+  assert(!parse_systemone_request(no_state, 2.0f, parsed, err));
+
+  // Allow null state when image is attached
+  ordered_json img_only = ordered_json::parse(R"({
+    "state": null,
+    "files": ["data:image/jpeg;base64,AAAA"],
+    "questions": {"q": {"type": "noul", "instructions": "cat?", "criteria": {"true": "cat present"}}}
+  })");
+  assert(parse_systemone_request(img_only, 2.0f, parsed, err));
+  assert(parsed.fields[0].options[1].second == "cat present");
+
+  // Validate invalid score_readout, abstain_below, set_size
+  ordered_json bad_ro = ordered_json::parse(R"({
+    "state": "s", "score_readout": "mode", "questions": {"q": {"type": "noul"}}
+  })");
+  assert(!parse_systemone_request(bad_ro, 2.0f, parsed, err));
+
+  ordered_json bad_ab = ordered_json::parse(R"({
+    "state": "s", "abstain_below": 0.0, "questions": {"q": {"type": "noul"}}
+  })");
+  assert(!parse_systemone_request(bad_ab, 2.0f, parsed, err));
+
+  ordered_json bad_ss = ordered_json::parse(R"({
+    "state": "s", "set_size": 0, "questions": {"q": {"type": "noul"}}
+  })");
+  assert(!parse_systemone_request(bad_ss, 2.0f, parsed, err));
+
+  // Test score_readout (mean / median / argmax) and abstain_below
+  ordered_json opt_req = ordered_json::parse(R"({
+    "state": "s",
+    "score_readout": "median",
+    "abstain_below": 0.6,
+    "set_size": 2,
+    "questions": {
+      "sev": {"type": "score", "instructions": "Rate", "criteria": ["low", "mid", "high"]},
+      "route": {
+        "type": "choice",
+        "instructions": "Pick",
+        "criteria": {"a": "A", "b": "B", "idk": "I don't know"}
+      }
+    }
+  })");
+  assert(parse_systemone_request(opt_req, 2.0f, parsed, err));
+  assert(parsed.score_readout == "median");
+  assert(std::fabs(parsed.abstain_below - 0.6f) < 1e-5f);
+  assert(parsed.set_size == 2);
+
+  // Probabilities roughly [0.1, 0.5, 0.4] -> argmax=1, mean=1.3, median=1
+  float s_logits[3] = {0.0f, 1.6094f, 1.3863f};
+  ordered_json s_mean, s_med, s_arg;
+  assert(build_systemone_answer(parsed.fields[0], s_logits, 1.0f, s_mean, err, {"mean", 0.0f}));
+  assert(build_systemone_answer(parsed.fields[0], s_logits, 1.0f, s_med, err, {"median", 0.0f}));
+  assert(build_systemone_answer(parsed.fields[0], s_logits, 1.0f, s_arg, err, {"argmax", 0.0f}));
+  assert(s_mean["score"].get<double>() > 1.2 && s_mean["score"].get<double>() < 1.4);
+  assert(s_med["score"].get<double>() == 1.0);
+  assert(s_arg["score"].get<double>() == 1.0);
+
+  // Near-tie between A and B -> p_max_other / total_other ~ 0.51 < 0.6 -> abstains to "idk"
+  float c_logits[3] = {1.05f, 1.0f, 0.0f};
+  ordered_json c_ans;
+  assert(build_systemone_answer(parsed.fields[1], c_logits, 1.0f, c_ans, err, {"mean", 0.6f}));
+  assert(c_ans["choice"] == "idk");
+  assert(c_ans["confidence"].get<double>() == c_ans["probabilities"]["idk"].get<double>());
+}
+
 int main() {
   test_parse_and_order_preservation();
   test_image_extraction_and_rejections();
   test_answers_and_calibration();
   test_slices_aliases_and_default_temp();
+  test_alignment_extensions_and_rejections();
   std::puts("test_decision_prompt: OK");
   return 0;
 }

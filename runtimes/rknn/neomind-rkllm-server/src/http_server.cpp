@@ -543,6 +543,7 @@ void HttpServer::handle_client(int client_fd) {
       nlohmann::json model_meta = {
           {"vocab_type", 2},
           {"n_vocab", engine_.vocab_size()},
+          {"n_ctx", engine_.max_context_len()},
           {"n_ctx_train", engine_.model_max_context_len()},
           {"n_embd", engine_.embed_dim()},
           {"modalities", {{"vision", engine_.has_vision()}, {"audio", engine_.has_audio()}}},
@@ -553,6 +554,14 @@ void HttpServer::handle_client(int client_fd) {
       nlohmann::json output_modalities = engine_.is_decision_mode()
                                              ? nlohmann::json::array({"decisions"})
                                              : nlohmann::json::array({"text"});
+      nlohmann::json architecture = {
+          {"input_modalities", input_modalities},
+          {"output_modalities", output_modalities},
+      };
+      if (engine_.is_decision_mode()) {
+        architecture["decision_primitives"] =
+            nlohmann::json::array({"noul", "choice", "score"});
+      }
       nlohmann::json resp = {
           {"object", "list"},
           {"models", {{{"name", cfg_.model_alias}, {"model", cfg_.model_alias}}}},
@@ -562,11 +571,7 @@ void HttpServer::handle_client(int client_fd) {
                {"object", "model"},
                {"created", created},
                {"owned_by", "llamacpp"},
-               {"architecture",
-                {
-                    {"input_modalities", input_modalities},
-                    {"output_modalities", output_modalities},
-                }},
+               {"architecture", architecture},
                {"meta", model_meta},
            }}},
       };

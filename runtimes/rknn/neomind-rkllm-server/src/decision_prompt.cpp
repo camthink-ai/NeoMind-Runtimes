@@ -169,12 +169,24 @@ bool parse_field(
   }
   const nlohmann::ordered_json& criteria = *criteria_ptr;
 
+  if (q.contains("multiple") && !q["multiple"].is_null()) {
+    if (!q["multiple"].is_boolean()) {
+      err = "question '" + key + "' 'multiple' must be a boolean";
+      return false;
+    }
+    if (q["multiple"].get<bool>()) {
+      err = "question '" + key +
+            "': 'multiple' is not supported by this model (supported primitives: noul, choice, score)";
+      return false;
+    }
+  }
+
   if (field.type == "noul") {
     std::string no_desc = "The answer is no (negative, or disagree with the claim).";
     std::string yes_desc = "The answer is yes (affirmative, or align with the claim).";
     if (effective_has_criteria) {
-      if (!criteria.is_object() || criteria.size() != 2) {
-        err = "noul question '" + key + "' criteria must be a 2-key object";
+      if (!criteria.is_object() || criteria.empty() || criteria.size() > 2) {
+        err = "noul question '" + key + "' criteria must be a 1- or 2-key object";
         return false;
       }
       bool no_set = false;
@@ -197,10 +209,6 @@ bool parse_field(
           err = "noul question '" + key + "' criteria keys must match no/false/0 and yes/true/1";
           return false;
         }
-      }
-      if (!no_set || !yes_set) {
-        err = "noul question '" + key + "' requires both negative and affirmative criteria";
-        return false;
       }
     }
     field.options.push_back({"no", no_desc});
@@ -293,7 +301,8 @@ bool parse_field(
       return false;
     }
   } else {
-    err = "unsupported question type '" + field.type + "' for '" + key + "'";
+    err = "unsupported question type '" + field.type + "' for '" + key +
+          "' (supported primitives: noul, choice, score)";
     return false;
   }
 
@@ -314,6 +323,33 @@ float normalized_confidence(const std::vector<float>& probs) {
   const float nf = static_cast<float>(n);
   const float c = (nf * pmax - 1.0f) / (nf - 1.0f);
   return std::max(0.0f, std::min(1.0f, c));
+}
+
+int find_abstain_option_index(const DecisionFieldSpec& field) {
+  for (size_t i = 0; i < field.options.size(); ++i) {
+    std::string text = field.options[i].second.empty() ? field.options[i].first
+                                                       : field.options[i].second;
+    const size_t start = text.find_first_not_of(" \t\r\n");
+    if (start == std::string::npos) continue;
+    const size_t end = text.find_last_not_of(" \t\r\n");
+    text = text.substr(start, end - start + 1);
+    for (char& ch : text) {
+      ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
+    }
+    // Normalize curly apostrophe (UTF-8 E2 80 99) to ASCII apostrophe.
+    for (size_t pos = text.find("\xE2\x80\x99"); pos != std::string::npos;
+         pos = text.find("\xE2\x80\x99", pos + 1)) {
+      text.replace(pos, 3, "'");
+    }
+    while (!text.empty() && (text.back() == '.' || text.back() == '!')) {
+      text.pop_back();
+    }
+    if (text == "i don't know" || text == "i do not know" ||
+        text == "i don't know the answer" || text == "i do not know the answer") {
+      return static_cast<int>(i);
+    }
+  }
+  return -1;
 }
 
 }  // namespace
@@ -389,6 +425,43 @@ bool parse_systemone_request(
     out.temperature = t;
   }
 
+  if (body.contains("score_readout") && !body["score_readout"].is_null()) {
+    if (!body["score_readout"].is_string()) {
+      err = "'score_readout' must be one of: mean, median, argmax";
+      return false;
+    }
+    const std::string readout = body["score_readout"].get<std::string>();
+    if (readout != "mean" && readout != "median" && readout != "argmax") {
+      err = "'score_readout' must be one of: mean, median, argmax";
+      return false;
+    }
+    out.score_readout = readout;
+  }
+  if (body.contains("abstain_below") && !body["abstain_below"].is_null()) {
+    if (!body["abstain_below"].is_number()) {
+      err = "'abstain_below' must be a number in (0, 1]";
+      return false;
+    }
+    const float share = body["abstain_below"].get<float>();
+    if (!std::isfinite(share) || !(share > 0.0f && share <= 1.0f)) {
+      err = "'abstain_below' must be a finite number in (0, 1]";
+      return false;
+    }
+    out.abstain_below = share;
+  }
+  if (body.contains("set_size") && !body["set_size"].is_null()) {
+    if (!body["set_size"].is_number_integer()) {
+      err = "'set_size' must be an integer >= 1";
+      return false;
+    }
+    const int64_t sz = body["set_size"].get<int64_t>();
+    if (sz < 1) {
+      err = "'set_size' must be >= 1";
+      return false;
+    }
+    out.set_size = static_cast<int>(sz);
+  }
+
   for (auto it = body["questions"].begin(); it != body["questions"].end(); ++it) {
     DecisionFieldSpec field;
     if (!parse_field(it.key(), it.value(), field, err)) {
@@ -416,6 +489,10 @@ bool parse_systemone_request(
     }
   }
   if (!extract_state_message_images(out.state, out.image_data_urls, err)) {
+    return false;
+  }
+  if (out.state.is_null() && out.image_data_urls.empty()) {
+    err = "state must be provided when no images are attached";
     return false;
   }
   return true;
@@ -526,7 +603,8 @@ bool build_systemone_answer(
     const float* logits,
     float temperature,
     nlohmann::ordered_json& out_answer,
-    std::string& err) {
+    std::string& err,
+    const DecisionAnswerOptions& opts) {
   const int n = static_cast<int>(field.options.size());
   std::vector<float> probs;
   if (!calibrate_decision_probabilities(logits, n, temperature, probs)) {
@@ -560,8 +638,24 @@ bool build_systemone_answer(
     }
   }
 
-  const double conf = round4(normalized_confidence(probs));
   if (field.type == "choice") {
+    const int abstain = (opts.abstain_below > 0.0f) ? find_abstain_option_index(field) : -1;
+    if (abstain >= 0) {
+      double total_other = 0.0;
+      double p_max_other = 0.0;
+      for (size_t i = 0; i < field.options.size(); ++i) {
+        if (static_cast<int>(i) != abstain) {
+          total_other += static_cast<double>(probs[i]);
+          if (static_cast<double>(probs[i]) > p_max_other) {
+            p_max_other = static_cast<double>(probs[i]);
+          }
+        }
+      }
+      if (total_other <= 0.0 || p_max_other < static_cast<double>(opts.abstain_below) * total_other) {
+        best = static_cast<size_t>(abstain);
+      }
+    }
+    const double conf = (abstain >= 0) ? round4(probs[best]) : round4(normalized_confidence(probs));
     out_answer["choice"] = field.options[best].first;
     out_answer["probabilities"] = std::move(prob_map);
     out_answer["confidence"] = conf;
@@ -569,14 +663,26 @@ bool build_systemone_answer(
   }
 
   if (field.type == "score") {
-    if (!std::isfinite(expected)) {
+    double score_val = expected;
+    if (opts.score_readout == "median") {
+      double mass = 0.0;
+      size_t level = field.options.size() - 1;
+      for (size_t i = 0; i < field.options.size() && mass < 0.5; ++i) {
+        mass += static_cast<double>(probs[i]);
+        level = i;
+      }
+      score_val = static_cast<double>(field.score_values[level]);
+    } else if (opts.score_readout == "argmax") {
+      score_val = static_cast<double>(field.score_values[best]);
+    }
+    if (!std::isfinite(score_val)) {
       err = "score exceeds finite range for question '" + field.key + "'";
       return false;
     }
-    out_answer["score"] = round4(expected);
+    out_answer["score"] = round4(score_val);
     out_answer["probabilities"] = std::move(prob_map);
     out_answer["legend"] = std::move(legend);
-    out_answer["confidence"] = conf;
+    out_answer["confidence"] = round4(normalized_confidence(probs));
     return true;
   }
 
