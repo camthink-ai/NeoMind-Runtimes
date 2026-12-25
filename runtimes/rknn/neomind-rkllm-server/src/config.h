@@ -8,7 +8,7 @@
 
 namespace neomind_rkllm {
 
-inline constexpr const char* kServerVersion = "0.5.7";
+inline constexpr const char* kServerVersion = "0.5.8";
 
 struct ServerConfig {
   std::string model_path;
@@ -21,8 +21,11 @@ struct ServerConfig {
   std::string audio_path;
 
   std::string mode = "chat";  // chat | decision
-  float decision_temp = 2.74776055f;  // official Intern-Decision-0.8B NLL calibration
-  bool decision_incremental = true;   // single persistent session + keep_history=1 slice prefill
+  std::string decision_arch = "auto";  // auto | intern | d1
+  std::string calibration_path;        // optional calibration.json for d1-2B
+  float decision_temp = 2.74776055f;   // official Intern-Decision-0.8B NLL calibration
+  bool decision_temp_explicit = false;
+  bool decision_incremental = true;    // single persistent session + keep_history=1 slice prefill
   bool keep_vision = false;
 
   std::string device_id = "0001:11:00.0";

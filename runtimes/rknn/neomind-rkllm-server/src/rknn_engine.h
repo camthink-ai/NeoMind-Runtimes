@@ -17,6 +17,7 @@
 
 #include "Tokenizer.h"
 #include "config.h"
+#include "d1_decision.h"
 #include "float16.h"
 #include "kv_planner.h"
 #include "reasoning_cache.h"
@@ -139,6 +140,8 @@ class RknnEngine {
   bool has_vision() const { return has_vision_; }
   bool has_audio() const { return false; }
   bool is_decision_mode() const { return cfg_.mode == "decision"; }
+  bool is_d1_decision() const { return d1_decision_mode_; }
+  float decision_temp() const { return cfg_.decision_temp; }
   bool has_think_tags() const { return has_think_tags_; }
   bool uses_chatml() const { return uses_chatml_; }
   bool is_busy() const { return is_busy_flag_.load(std::memory_order_relaxed); }
@@ -180,6 +183,13 @@ class RknnEngine {
   int init_vision_io();
   int init_internal_share();
   int init_decision_mode();
+  int init_d1_decision_mode();
+  int load_d1_rope_safetensors(const std::string& path);
+  int load_d1_vision_on_demand();
+  void release_d1_vision();
+  DecisionRunResult run_d1_decision(
+      const nlohmann::ordered_json& req_body,
+      const std::function<bool()>& is_aborted);
   int load_decision_vision();
   void release_decision_vision();
   int apply_callbacks(bool device_sampling);
@@ -290,6 +300,29 @@ class RknnEngine {
   bool decision_received_ = false;
   bool decision_callback_error_ = false;
   bool decision_vision_loaded_ = false;
+  bool d1_decision_mode_ = false;
+  bool d1_vis_io_aliased_ = false;
+  void* d1_hf_tok_handle_ = nullptr;
+  std::vector<std::string> d1_special_tokens_;
+  mutable std::unordered_map<std::string, std::vector<int32_t>> d1_short_tok_cache_;
+  D1Calibration d1_cal_;
+  std::vector<rknn3_tensor_attr> d1_text_in_attrs_;
+  std::vector<rknn3_tensor_attr> d1_text_out_attrs_;
+  std::vector<rknn3_tensor> d1_text_ins_;
+  std::vector<rknn3_tensor> d1_text_outs_;
+  std::vector<rknn3_tensor_attr> d1_vis_in_attrs_;
+  std::vector<rknn3_tensor_attr> d1_vis_out_attrs_;
+  std::vector<rknn3_tensor> d1_vis_ins_;
+  std::vector<rknn3_tensor> d1_vis_outs_;
+  std::vector<std::vector<uint8_t>> d1_rope_bufs_;
+  struct D1VisionCacheEntry {
+    uint64_t hash = 0;
+    size_t url_len = 0;
+    std::vector<uint16_t> embeds;  // 144 * 2048 FP16
+  };
+  std::mutex d1_vis_cache_mu_;
+  std::deque<D1VisionCacheEntry> d1_vision_cache_;
+  uint64_t d1_vision_cache_hits_ = 0;
   ActiveReasoningCache reasoning_cache_;
   mutable std::mutex reasoning_mu_;
 

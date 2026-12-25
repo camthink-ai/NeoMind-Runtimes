@@ -11,10 +11,16 @@
 #include <cstdlib>
 #include <cstring>
 #include <fcntl.h>
+#include <fstream>
 #include <nlohmann/json.hpp>
 #include <sys/mman.h>
 #include <sys/stat.h>
 #include <unistd.h>
+#include <unordered_set>
+
+#ifdef NEOMIND_HAS_HF_TOKENIZER
+#include "tokenizers_c.h"
+#endif
 
 #if defined(__linux__) && defined(__GLIBC__)
 #include <malloc.h>
@@ -50,6 +56,99 @@ bool equals_ascii_ci(const std::string& a, const char* b) {
   }
   return true;
 }
+
+bool ends_with_ci(const std::string& s, const char* suffix) {
+  size_t slen = std::strlen(suffix);
+  if (s.size() < slen) return false;
+  size_t off = s.size() - slen;
+  for (size_t i = 0; i < slen; ++i) {
+    if (std::tolower(static_cast<unsigned char>(s[off + i])) !=
+        std::tolower(static_cast<unsigned char>(suffix[i]))) {
+      return false;
+    }
+  }
+  return true;
+}
+
+std::string dirname_of(const std::string& path) {
+  size_t pos = path.find_last_of('/');
+  if (pos == std::string::npos) return ".";
+  if (pos == 0) return "/";
+  return path.substr(0, pos);
+}
+
+uint64_t fnv1a_64_bytes(const void* data, size_t len) {
+  uint64_t hash = 14695981039346656037ULL;
+  const auto* p = static_cast<const uint8_t*>(data);
+  for (size_t i = 0; i < len; ++i) {
+    hash ^= static_cast<uint64_t>(p[i]);
+    hash *= 1099511628211ULL;
+  }
+  return hash;
+}
+
+#ifdef NEOMIND_HAS_HF_TOKENIZER
+class HfTokenizerAdapter final : public D1TokenizerView {
+ public:
+  HfTokenizerAdapter(TokenizerHandle h,
+                     const std::vector<std::string>& specials,
+                     std::mutex& mu,
+                     std::unordered_map<std::string, std::vector<int32_t>>* short_cache = nullptr)
+      : handle_(h), specials_(specials), mu_(mu), short_cache_(short_cache) {}
+
+  std::vector<int32_t> encode(const std::string& text) const override {
+    std::vector<int32_t> out;
+    if (!handle_ || text.empty()) return out;
+    const bool use_cache = (short_cache_ != nullptr && text.size() <= 8);
+    std::lock_guard<std::mutex> lk(mu_);
+    if (use_cache) {
+      auto it = short_cache_->find(text);
+      if (it != short_cache_->end()) return it->second;
+    }
+    TokenizerEncodeResult res{};
+    tokenizers_encode(handle_, text.data(), text.size(), 0, &res);
+    if (res.token_ids && res.len > 0) {
+      out.resize(res.len);
+      for (size_t i = 0; i < res.len; ++i) out[i] = static_cast<int32_t>(res.token_ids[i]);
+    }
+    tokenizers_free_encode_results(&res, 1);
+    if (use_cache && short_cache_->size() < 4096) {
+      short_cache_->emplace(text, out);
+    }
+    return out;
+  }
+
+  std::string decode_one(int32_t id) const override {
+    if (!handle_ || id < 0) return {};
+    std::lock_guard<std::mutex> lk(mu_);
+    uint32_t u = static_cast<uint32_t>(id);
+    tokenizers_decode(handle_, &u, 1, 0);
+    const char* ptr = nullptr;
+    size_t len = 0;
+    tokenizers_get_decode_str(handle_, &ptr, &len);
+    if (!ptr || len == 0) return {};
+    return std::string(ptr, len);
+  }
+
+  int32_t token_to_id(const std::string& tok) const override {
+    if (!handle_) return -1;
+    std::lock_guard<std::mutex> lk(mu_);
+    int32_t id = -1;
+    tokenizers_token_to_id(handle_, tok.data(), tok.size(), &id);
+    return id;
+  }
+
+  const std::vector<std::string>& special_tokens() const override {
+    return specials_;
+  }
+
+ private:
+  TokenizerHandle handle_;
+  const std::vector<std::string>& specials_;
+  std::mutex& mu_;
+  std::unordered_map<std::string, std::vector<int32_t>>* short_cache_;
+};
+#endif
 
 int64_t now_us() {
   using namespace std::chrono;
@@ -113,6 +212,49 @@ RknnEngine::~RknnEngine() {
 }
 
 void RknnEngine::shutdown() {
+  if (d1_decision_mode_) {
+    // Match verified triple-residency teardown order:
+    // 1. Free non-aliased Vision I/O mems (skip when aliased onto ctx_).
+    if (!d1_vis_io_aliased_ && vision_ctx_) {
+      for (auto& t : d1_vis_ins_) {
+        if (t.mem) rknn3_destroy_mem(vision_ctx_, t.mem);
+        t.mem = nullptr;
+      }
+      for (auto& t : d1_vis_outs_) {
+        if (t.mem) rknn3_destroy_mem(vision_ctx_, t.mem);
+        t.mem = nullptr;
+      }
+    }
+    d1_vis_ins_.clear();
+    d1_vis_outs_.clear();
+    // 2. Free Text I/O + shared internal mems on ctx_ BEFORE destroying either ctx.
+    if (ctx_) {
+      for (auto& t : d1_text_ins_) {
+        if (t.mem) rknn3_destroy_mem(ctx_, t.mem);
+        t.mem = nullptr;
+      }
+      for (auto& t : d1_text_outs_) {
+        if (t.mem) rknn3_destroy_mem(ctx_, t.mem);
+        t.mem = nullptr;
+      }
+      for (auto* m : shared_internal_mems_) {
+        if (m) rknn3_destroy_mem(ctx_, m);
+      }
+      shared_internal_mems_.clear();
+    }
+    d1_text_ins_.clear();
+    d1_text_outs_.clear();
+    d1_vis_io_aliased_ = false;
+    d1_vision_cache_.clear();
+    d1_rope_bufs_.clear();
+#ifdef NEOMIND_HAS_HF_TOKENIZER
+    if (d1_hf_tok_handle_) {
+      tokenizers_free(static_cast<TokenizerHandle>(d1_hf_tok_handle_));
+      d1_hf_tok_handle_ = nullptr;
+    }
+#endif
+    d1_decision_mode_ = false;
+  }
   release_decision_vision();
   if (has_decision_output_tensor_) {
     if (decision_output_tensor_.mem && ctx_) {
@@ -710,6 +852,16 @@ int RknnEngine::init(const ServerConfig& cfg) {
   } else {
     resolved_device_id_ = "native";
     std::fprintf(stderr, "[engine] using RKNN3 native on-chip device (/dev/rknpu3)\n");
+  }
+
+  // Dispatch KV-free d1-2B decision backend before initializing ctx_ so
+  // Vision can be loaded first with shared internal + aliased I/O buffers.
+  const bool want_d1 =
+      is_decision_mode() &&
+      (cfg_.decision_arch == "d1" ||
+       (cfg_.decision_arch == "auto" && ends_with_ci(cfg_.tokenizer_path, ".json")));
+  if (want_d1) {
+    return init_d1_decision_mode();
   }
 
   ret = rknn3_init(&ctx_, ext_ptr);
@@ -2687,6 +2839,9 @@ int RknnEngine::cb_decision_result(void* ud, RKLLMResult* result, LLMCallState s
 DecisionRunResult RknnEngine::run_decision(
     const nlohmann::ordered_json& req_body,
     const std::function<bool()>& is_aborted) {
+  if (d1_decision_mode_) {
+    return run_d1_decision(req_body, is_aborted);
+  }
   DecisionRunResult res;
   if (!is_decision_mode()) {
     res.http_status = 501;
@@ -3128,6 +3283,915 @@ DecisionRunResult RknnEngine::run_decision(
        }},
   };
   return res;
+}
+
+int RknnEngine::load_d1_rope_safetensors(const std::string& path) {
+  int fd = open(path.c_str(), O_RDONLY);
+  if (fd < 0) {
+    std::fprintf(stderr, "[d1] failed to open rope safetensors: %s\n", path.c_str());
+    return -1;
+  }
+  struct stat st {};
+  if (fstat(fd, &st) < 0 || st.st_size < 16) {
+    close(fd);
+    std::fprintf(stderr, "[d1] invalid rope safetensors stat: %s\n", path.c_str());
+    return -1;
+  }
+  size_t fsz = static_cast<size_t>(st.st_size);
+  void* map = mmap(nullptr, fsz, PROT_READ, MAP_PRIVATE, fd, 0);
+  close(fd);
+  if (map == MAP_FAILED) {
+    std::fprintf(stderr, "[d1] mmap rope safetensors failed: %s\n", path.c_str());
+    return -1;
+  }
+  uint64_t hdr_len = 0;
+  std::memcpy(&hdr_len, map, sizeof(hdr_len));
+  if (hdr_len == 0 || hdr_len > fsz - sizeof(hdr_len)) {
+    munmap(map, fsz);
+    std::fprintf(stderr, "[d1] invalid rope safetensors header len\n");
+    return -1;
+  }
+  const char* hdr_json = static_cast<const char*>(map) + sizeof(hdr_len);
+  const uint8_t* data_base = static_cast<const uint8_t*>(map) + sizeof(hdr_len) + hdr_len;
+  const char* kNames[4] = {"cos_full", "sin_full", "cos_sliding", "sin_sliding"};
+  constexpr size_t kExpectedBytes = static_cast<size_t>(kD1BucketLen) * 128u * 2u;  // 131072 B
+  d1_rope_bufs_.assign(4, {});
+  try {
+    auto j = nlohmann::json::parse(hdr_json, hdr_json + hdr_len);
+    for (int i = 0; i < 4; ++i) {
+      const auto& entry = j.at(kNames[i]);
+      auto offsets = entry.at("data_offsets").get<std::vector<int64_t>>();
+      if (offsets.size() != 2 || offsets[0] < 0 || offsets[1] < offsets[0]) {
+        throw std::runtime_error(std::string("bad data_offsets for ") + kNames[i]);
+      }
+      size_t nbytes = static_cast<size_t>(offsets[1] - offsets[0]);
+      if (nbytes != kExpectedBytes ||
+          static_cast<size_t>(offsets[1]) > fsz - sizeof(hdr_len) - hdr_len) {
+        throw std::runtime_error(std::string("unexpected size for ") + kNames[i]);
+      }
+      d1_rope_bufs_[static_cast<size_t>(i)].assign(data_base + offsets[0], data_base + offsets[1]);
+    }
+  } catch (const std::exception& e) {
+    munmap(map, fsz);
+    std::fprintf(stderr, "[d1] failed parsing rope safetensors: %s\n", e.what());
+    return -1;
+  }
+  munmap(map, fsz);
+  return 0;
+}
+
+static int d1_query_io_attrs(rknn3_context ctx,
+                             const char* tag,
+                             std::vector<rknn3_tensor_attr>& in_attrs,
+                             std::vector<rknn3_tensor_attr>& out_attrs) {
+  rknn3_input_output_num io_num{};
+  int ret = rknn3_query(ctx, RKNN3_QUERY_IN_OUT_NUM, &io_num, sizeof(io_num));
+  if (ret != RKNN3_SUCCESS || io_num.n_input == 0 || io_num.n_output == 0) {
+    std::fprintf(stderr, "[d1-%s] RKNN3_QUERY_IN_OUT_NUM failed ret=%d in=%u out=%u\n",
+                 tag, ret, io_num.n_input, io_num.n_output);
+    return ret != RKNN3_SUCCESS ? ret : -1;
+  }
+  in_attrs.resize(io_num.n_input);
+  out_attrs.resize(io_num.n_output);
+  for (uint32_t i = 0; i < io_num.n_input; ++i) {
+    in_attrs[i] = {};
+    in_attrs[i].index = i;
+    ret = rknn3_query(ctx, RKNN3_QUERY_INPUT_ATTR, &in_attrs[i], sizeof(rknn3_tensor_attr));
+    if (ret != RKNN3_SUCCESS) {
+      std::fprintf(stderr, "[d1-%s] RKNN3_QUERY_INPUT_ATTR[%u] failed ret=%d\n", tag, i, ret);
+      return ret;
+    }
+  }
+  for (uint32_t i = 0; i < io_num.n_output; ++i) {
+    out_attrs[i] = {};
+    out_attrs[i].index = i;
+    ret = rknn3_query(ctx, RKNN3_QUERY_OUTPUT_ATTR, &out_attrs[i], sizeof(rknn3_tensor_attr));
+    if (ret != RKNN3_SUCCESS) {
+      std::fprintf(stderr, "[d1-%s] RKNN3_QUERY_OUTPUT_ATTR[%u] failed ret=%d\n", tag, i, ret);
+      return ret;
+    }
+  }
+  return 0;
+}
+
+int RknnEngine::load_d1_vision_on_demand() {
+  if (decision_vision_loaded_ && vision_ctx_) return 0;
+  rknn3_init_extend ext{};
+  char dev_buf[RKNN3_MAX_DEV_LEN]{};
+  rknn3_init_extend* ext_ptr = nullptr;
+  if (!use_native_device_ && !resolved_device_id_.empty()) {
+    std::strncpy(dev_buf, resolved_device_id_.c_str(), sizeof(dev_buf) - 1);
+    ext.device_id = dev_buf;
+    ext_ptr = &ext;
+  }
+  int ret = rknn3_init(&vision_ctx_, ext_ptr);
+  if (ret != RKNN3_SUCCESS) {
+    std::fprintf(stderr, "[d1-vis] rknn3_init failed ret=%d\n", ret);
+    vision_ctx_ = 0;
+    return ret;
+  }
+  const char* vweight = cfg_.vision_weight_path.empty() ? nullptr : cfg_.vision_weight_path.c_str();
+  ret = rknn3_load_model_from_path(vision_ctx_, cfg_.vision_path.c_str(), vweight);
+  if (ret != RKNN3_SUCCESS) {
+    std::fprintf(stderr, "[d1-vis] load failed ret=%d\n", ret);
+    release_d1_vision();
+    return ret;
+  }
+  rknn3_config vrc{};
+  uint32_t vmask = cfg_.vision_core_mask;
+  if (vmask == 0) vmask = use_native_device_ ? 0x1u : cfg_.core_mask;
+  vision_core_mask_ = vmask;
+  vrc.run_core_mask = vmask;
+  vrc.user_mem_internal = 0;
+  ret = rknn3_model_init(vision_ctx_, &vrc);
+  if (ret != RKNN3_SUCCESS) {
+    std::fprintf(stderr, "[d1-vis] model_init failed ret=%d\n", ret);
+    release_d1_vision();
+    return ret;
+  }
+  if (d1_query_io_attrs(vision_ctx_, "vis", d1_vis_in_attrs_, d1_vis_out_attrs_) != 0) {
+    release_d1_vision();
+    return -1;
+  }
+  d1_vis_ins_.resize(1);
+  d1_vis_ins_[0].attr = &d1_vis_in_attrs_[0];
+  d1_vis_ins_[0].mem = rknn3_create_mem(vision_ctx_, d1_vis_in_attrs_[0].aligned_size,
+                                        d1_vis_in_attrs_[0].core_id, RKNN3_FLAG_MEMORY_CACHEABLE);
+  d1_vis_outs_.resize(1);
+  d1_vis_outs_[0].attr = &d1_vis_out_attrs_[0];
+  d1_vis_outs_[0].mem = rknn3_create_mem(vision_ctx_, d1_vis_out_attrs_[0].aligned_size,
+                                         d1_vis_out_attrs_[0].core_id, RKNN3_FLAG_MEMORY_CACHEABLE);
+  if (!d1_vis_ins_[0].mem || !d1_vis_outs_[0].mem) {
+    std::fprintf(stderr, "[d1-vis] rknn3_create_mem failed\n");
+    release_d1_vision();
+    return -1;
+  }
+  d1_vis_io_aliased_ = false;
+  decision_vision_loaded_ = true;
+  return 0;
+}
+
+void RknnEngine::release_d1_vision() {
+  if (d1_vis_io_aliased_) return;  // Resident shared-IO vision stays alive until shutdown().
+  if (vision_ctx_) {
+    for (auto& t : d1_vis_ins_) {
+      if (t.mem) rknn3_destroy_mem(vision_ctx_, t.mem);
+      t.mem = nullptr;
+    }
+    for (auto& t : d1_vis_outs_) {
+      if (t.mem) rknn3_destroy_mem(vision_ctx_, t.mem);
+      t.mem = nullptr;
+    }
+    rknn3_destroy(vision_ctx_);
+    vision_ctx_ = 0;
+  }
+  d1_vis_ins_.clear();
+  d1_vis_outs_.clear();
+  decision_vision_loaded_ = false;
+}
+
+int RknnEngine::init_d1_decision_mode() {
+#ifndef NEOMIND_HAS_HF_TOKENIZER
+  std::fprintf(stderr, "[d1] binary was built without tokenizers-cpp HF tokenizer support\n");
+  return -1;
+#else
+  d1_decision_mode_ = true;
+  // 1) Load HF tokenizer.json + extract special tokens for d1_plain().
+  std::string tok_json;
+  {
+    std::ifstream ifs(cfg_.tokenizer_path, std::ios::binary);
+    if (!ifs.is_open()) {
+      std::fprintf(stderr, "[d1] cannot open tokenizer.json: %s\n", cfg_.tokenizer_path.c_str());
+      return -1;
+    }
+    tok_json.assign((std::istreambuf_iterator<char>(ifs)), std::istreambuf_iterator<char>());
+  }
+  if (tok_json.empty()) {
+    std::fprintf(stderr, "[d1] empty tokenizer.json: %s\n", cfg_.tokenizer_path.c_str());
+    return -1;
+  }
+  TokenizerHandle th = tokenizers_new_from_str(tok_json.data(), tok_json.size());
+  if (!th) {
+    std::fprintf(stderr, "[d1] tokenizers_new_from_str failed for %s\n", cfg_.tokenizer_path.c_str());
+    return -1;
+  }
+  d1_hf_tok_handle_ = th;
+  size_t tok_vocab = 0;
+  tokenizers_get_vocab_size(th, &tok_vocab);
+  try {
+    auto tj = nlohmann::json::parse(tok_json);
+    std::unordered_set<std::string> sp_set;
+    if (tj.contains("added_tokens") && tj["added_tokens"].is_array()) {
+      for (const auto& at : tj["added_tokens"]) {
+        if (at.is_object() && at.value("special", false) && at.contains("content") &&
+            at["content"].is_string()) {
+          std::string c = at["content"].get<std::string>();
+          if (c.size() > 1) sp_set.insert(std::move(c));
+        }
+      }
+    }
+    d1_special_tokens_.assign(sp_set.begin(), sp_set.end());
+    std::sort(d1_special_tokens_.begin(), d1_special_tokens_.end(),
+              [](const std::string& a, const std::string& b) {
+                if (a.size() != b.size()) return a.size() > b.size();
+                return a < b;
+              });
+  } catch (const std::exception& e) {
+    std::fprintf(stderr, "[d1] warning: failed parsing added_tokens for special list: %s\n", e.what());
+  }
+  int32_t img_tid = -1, bos_tid = -1;
+  tokenizers_token_to_id(th, "<|image|>", 9, &img_tid);
+  tokenizers_token_to_id(th, "<|startoftext|>", 15, &bos_tid);
+  if (img_tid != kD1ImageTokenId || bos_tid != kD1BosTokenId) {
+    std::fprintf(stderr, "[d1] warning: unexpected special ids <|image|>=%d <|startoftext|>=%d (expected %d/%d)\n",
+                 img_tid, bos_tid, kD1ImageTokenId, kD1BosTokenId);
+  }
+  std::fprintf(stderr, "[d1] HF tokenizer loaded vocab=%zu specials=%zu <|image|>=%d\n",
+               tok_vocab, d1_special_tokens_.size(), img_tid);
+
+  // 2) Load calibration.json (explicit path or sibling next to model.rknn).
+  d1_cal_ = D1Calibration{};
+  std::string cal_path = cfg_.calibration_path;
+  if (cal_path.empty()) {
+    std::string sibling = dirname_of(cfg_.model_path) + "/calibration.json";
+    if (access(sibling.c_str(), R_OK) == 0) cal_path = sibling;
+  }
+  if (!cal_path.empty()) {
+    std::string cal_err;
+    if (!load_d1_calibration_file(cal_path, d1_cal_, cal_err)) {
+      std::fprintf(stderr, "[d1] failed to load calibration %s: %s\n", cal_path.c_str(), cal_err.c_str());
+      return -1;
+    }
+    std::fprintf(stderr, "[d1] loaded calibration %s (default_temp=%.4f tables=%zu)\n",
+                 cal_path.c_str(), d1_cal_.default_temp, d1_cal_.tables.size());
+  } else {
+    std::fprintf(stderr, "[d1] no calibration.json found; using default_temp=%.4f\n", d1_cal_.default_temp);
+  }
+  if (cfg_.decision_temp_explicit) {
+    d1_cal_.default_temp = cfg_.decision_temp;
+  } else {
+    cfg_.decision_temp = d1_cal_.default_temp;
+  }
+
+  // 3) Memory-map FP16 tied embedding/lm_head table [128000, 2048] (0 NPU DDR).
+  vocab_size_ = kD1VocabSize;
+  if (load_embedding(cfg_.embed_path) != 0) return -1;
+  if (!embed_map_) {
+    std::fprintf(stderr, "[d1] embed mmap required for sparse readout\n");
+    return -1;
+  }
+  if (embedding_dim_ != kD1HiddenDim ||
+      embed_size_ != static_cast<size_t>(kD1VocabSize) * kD1HiddenDim * sizeof(uint16_t)) {
+    std::fprintf(stderr, "[d1] unexpected embed dimensions: vocab=%d dim=%d bytes=%zu\n",
+                 vocab_size_, embedding_dim_, embed_size_);
+    return -1;
+  }
+
+  // Pre-warm short-token encode cache and touch embed pages for common readout tokens
+  // (~2,030 rows ~= 8 MB) to eliminate first-request FFI tokenize + MADV_RANDOM page faults.
+  {
+    HfTokenizerAdapter warm_tok(static_cast<TokenizerHandle>(d1_hf_tok_handle_),
+                                d1_special_tokens_, tok_mu_, &d1_short_tok_cache_);
+    const uint8_t* emb_bytes = static_cast<const uint8_t*>(embed_map_);
+    constexpr size_t kRowBytes = static_cast<size_t>(kD1HiddenDim) * sizeof(uint16_t);
+    volatile uint8_t sink = 0;
+    auto warm_word = [&](const std::string& w) {
+      auto ids = warm_tok.encode(w);
+      if (ids.size() == 1 && ids[0] >= 0 && ids[0] < kD1VocabSize) {
+        sink ^= emb_bytes[static_cast<size_t>(ids[0]) * kRowBytes];
+      }
+    };
+    for (const char* w : {"yes", "no", "Yes", "No", " yes", " no", " Yes", " No"}) {
+      warm_word(w);
+    }
+    for (int i = 0; i < 1000; ++i) {
+      std::string s = std::to_string(i);
+      warm_word(s);
+      warm_word(" " + s);
+    }
+    for (char c = 'A'; c <= 'Z'; ++c) {
+      std::string s(1, c);
+      warm_word(s);
+      warm_word(" " + s);
+    }
+    (void)sink;
+    std::fprintf(stderr, "[d1] pre-warmed short token cache entries=%zu\n",
+                 d1_short_tok_cache_.size());
+  }
+
+  // 4) Load precomputed FP16 RoPE tables (explicit --rope or sibling d1-2B-s512-rope.safetensors).
+  std::string rope_path = cfg_.rope_safetensors_path;
+  if (rope_path.empty()) {
+    std::string sibling = dirname_of(cfg_.model_path) + "/d1-2B-s512-rope.safetensors";
+    if (access(sibling.c_str(), R_OK) == 0) rope_path = sibling;
+  }
+  if (rope_path.empty() || load_d1_rope_safetensors(rope_path) != 0) {
+    std::fprintf(stderr, "[d1] missing or invalid rope safetensors (pass --rope): %s\n", rope_path.c_str());
+    return -1;
+  }
+
+  // 5) Initialize RKNN3 Vision + Text contexts.
+  const bool have_vis_files = !cfg_.vision_path.empty() && access(cfg_.vision_path.c_str(), R_OK) == 0 &&
+                              (cfg_.vision_weight_path.empty() || access(cfg_.vision_weight_path.c_str(), R_OK) == 0);
+  if (!cfg_.vision_path.empty() && !have_vis_files) {
+    std::fprintf(stderr, "[d1] vision file unreadable: %s\n", cfg_.vision_path.c_str());
+    return -1;
+  }
+  has_vision_ = have_vis_files;
+  const bool resident_shared = have_vis_files && cfg_.keep_vision;
+
+  auto make_ext = [&](rknn3_init_extend& ext, char* buf) -> rknn3_init_extend* {
+    if (use_native_device_ || resolved_device_id_.empty()) return nullptr;
+    std::strncpy(buf, resolved_device_id_.c_str(), RKNN3_MAX_DEV_LEN - 1);
+    ext.device_id = buf;
+    return &ext;
+  };
+
+  int ret = RKNN3_SUCCESS;
+  llm_core_mask_ = (use_native_device_ && !cfg_.core_mask_explicit) ? 0x1u : cfg_.core_mask;
+  vision_core_mask_ = (cfg_.vision_core_mask != 0)
+                          ? cfg_.vision_core_mask
+                          : (use_native_device_ ? 0x1u : llm_core_mask_);
+
+  // Load Vision FIRST with user_mem_internal=1 when co-residing with Spark-X2.6-1.7B (64K).
+  if (resident_shared) {
+    rknn3_init_extend vext{};
+    char vdev[RKNN3_MAX_DEV_LEN]{};
+    ret = rknn3_init(&vision_ctx_, make_ext(vext, vdev));
+    if (ret != RKNN3_SUCCESS) {
+      std::fprintf(stderr, "[d1-vis] rknn3_init failed ret=%d\n", ret);
+      vision_ctx_ = 0;
+      return ret;
+    }
+    const char* vweight = cfg_.vision_weight_path.empty() ? nullptr : cfg_.vision_weight_path.c_str();
+    ret = rknn3_load_model_from_path(vision_ctx_, cfg_.vision_path.c_str(), vweight);
+    if (ret != RKNN3_SUCCESS) {
+      std::fprintf(stderr, "[d1-vis] load failed ret=%d\n", ret);
+      return ret;
+    }
+    rknn3_config vrc{};
+    vrc.run_core_mask = vision_core_mask_;
+    vrc.user_mem_internal = 1;
+    ret = rknn3_model_init(vision_ctx_, &vrc);
+    if (ret != RKNN3_SUCCESS) {
+      std::fprintf(stderr, "[d1-vis] model_init failed ret=%d\n", ret);
+      return ret;
+    }
+    if (d1_query_io_attrs(vision_ctx_, "vis", d1_vis_in_attrs_, d1_vis_out_attrs_) != 0) return -1;
+  }
+
+  rknn3_init_extend text_ext{};
+  char tdev[RKNN3_MAX_DEV_LEN]{};
+  ret = rknn3_init(&ctx_, make_ext(text_ext, tdev));
+  if (ret != RKNN3_SUCCESS) {
+    std::fprintf(stderr, "[d1-text] rknn3_init failed ret=%d\n", ret);
+    ctx_ = 0;
+    return ret;
+  }
+  const char* lweight = cfg_.weight_path.empty() ? nullptr : cfg_.weight_path.c_str();
+  ret = rknn3_load_model_from_path(ctx_, cfg_.model_path.c_str(), lweight);
+  if (ret != RKNN3_SUCCESS) {
+    std::fprintf(stderr, "[d1-text] load failed ret=%d\n", ret);
+    return ret;
+  }
+  rknn3_config trc{};
+  trc.run_core_mask = llm_core_mask_;
+  trc.user_mem_internal = resident_shared ? 1 : 0;
+  ret = rknn3_model_init(ctx_, &trc);
+  if (ret != RKNN3_SUCCESS) {
+    std::fprintf(stderr, "[d1-text] model_init failed ret=%d\n", ret);
+    return ret;
+  }
+  if (d1_query_io_attrs(ctx_, "text", d1_text_in_attrs_, d1_text_out_attrs_) != 0) return -1;
+  if (d1_text_in_attrs_.size() != 8 || d1_text_out_attrs_.size() != 1) {
+    std::fprintf(stderr, "[d1-text] unexpected IO count: in=%zu out=%zu (expected 8/1)\n",
+                 d1_text_in_attrs_.size(), d1_text_out_attrs_.size());
+    return -1;
+  }
+
+  if (resident_shared) {
+    if (init_internal_share() != 0) {
+      std::fprintf(stderr, "[d1] init_internal_share failed\n");
+      return -1;
+    }
+    // Alias Vision IN[0]/OUT[0] onto Text IN[0]/IN[1] so RK1828 core 0 IO stays ~3.69 MiB.
+    d1_text_ins_.resize(8);
+    for (size_t i = 0; i < 8; ++i) {
+      d1_text_ins_[i].attr = &d1_text_in_attrs_[i];
+      uint64_t alloc_sz = d1_text_in_attrs_[i].aligned_size;
+      if (i == 0) alloc_sz = std::max(alloc_sz, d1_vis_in_attrs_[0].aligned_size);
+      if (i == 1) alloc_sz = std::max(alloc_sz, d1_vis_out_attrs_[0].aligned_size);
+      d1_text_ins_[i].mem = rknn3_create_mem(ctx_, alloc_sz, d1_text_in_attrs_[i].core_id,
+                                             RKNN3_FLAG_MEMORY_CACHEABLE);
+      if (!d1_text_ins_[i].mem) {
+        std::fprintf(stderr, "[d1] shared IO alloc failed for text IN[%zu] (%llu B)\n",
+                     i, static_cast<unsigned long long>(alloc_sz));
+        return -1;
+      }
+    }
+    d1_text_outs_.resize(1);
+    d1_text_outs_[0].attr = &d1_text_out_attrs_[0];
+    d1_text_outs_[0].mem = rknn3_create_mem(ctx_, d1_text_out_attrs_[0].aligned_size,
+                                            d1_text_out_attrs_[0].core_id, RKNN3_FLAG_MEMORY_CACHEABLE);
+    if (!d1_text_outs_[0].mem) {
+      std::fprintf(stderr, "[d1] shared IO alloc failed for text OUT[0]\n");
+      return -1;
+    }
+    d1_vis_ins_.resize(1);
+    d1_vis_ins_[0].attr = &d1_vis_in_attrs_[0];
+    d1_vis_ins_[0].mem = d1_text_ins_[0].mem;
+    d1_vis_outs_.resize(1);
+    d1_vis_outs_[0].attr = &d1_vis_out_attrs_[0];
+    d1_vis_outs_[0].mem = d1_text_ins_[1].mem;
+    d1_vis_io_aliased_ = true;
+    decision_vision_loaded_ = true;
+  } else {
+    d1_text_ins_.resize(8);
+    for (size_t i = 0; i < 8; ++i) {
+      d1_text_ins_[i].attr = &d1_text_in_attrs_[i];
+      d1_text_ins_[i].mem = rknn3_create_mem(ctx_, d1_text_in_attrs_[i].aligned_size,
+                                             d1_text_in_attrs_[i].core_id, RKNN3_FLAG_MEMORY_CACHEABLE);
+      if (!d1_text_ins_[i].mem) {
+        std::fprintf(stderr, "[d1] IO alloc failed for text IN[%zu]\n", i);
+        return -1;
+      }
+    }
+    d1_text_outs_.resize(1);
+    d1_text_outs_[0].attr = &d1_text_out_attrs_[0];
+    d1_text_outs_[0].mem = rknn3_create_mem(ctx_, d1_text_out_attrs_[0].aligned_size,
+                                            d1_text_out_attrs_[0].core_id, RKNN3_FLAG_MEMORY_CACHEABLE);
+    if (!d1_text_outs_[0].mem) {
+      std::fprintf(stderr, "[d1] IO alloc failed for text OUT[0]\n");
+      return -1;
+    }
+  }
+
+  // Upload static RoPE tables (cos_full, sin_full, cos_sliding, sin_sliding) once to IN[3..6].
+  for (size_t r = 0; r < 4; ++r) {
+    size_t idx = 3 + r;
+    std::memset(d1_text_ins_[idx].mem->virt_addr, 0, d1_text_in_attrs_[idx].aligned_size);
+    std::memcpy(d1_text_ins_[idx].mem->virt_addr, d1_rope_bufs_[r].data(), d1_rope_bufs_[r].size());
+    ret = rknn3_mem_sync(ctx_, d1_text_ins_[idx].mem, RKNN3_MEMORY_SYNC_TO_DEVICE);
+    if (ret != RKNN3_SUCCESS) {
+      std::fprintf(stderr, "[d1] failed syncing RoPE IN[%zu] ret=%d\n", idx, ret);
+      return ret;
+    }
+  }
+
+  max_ctx_ = kD1BucketLen;
+  llm_cfg_.max_ctx_len = kD1BucketLen;
+  vision_w_ = kD1VisionSize;
+  vision_h_ = kD1VisionSize;
+  vision_n_tokens_ = kD1ImageTokens;
+  vision_embed_dim_ = kD1HiddenDim;
+  uses_chatml_ = true;
+
+  std::fprintf(stderr,
+               "[d1] ready alias=%s device=%s core_mask=0x%x bucket=%d max_slots=%d "
+               "vision=%s keep_vision=%s shared_io=%s default_temp=%.4f\n",
+               cfg_.model_alias.c_str(), resolved_device_id_.c_str(), llm_core_mask_,
+               kD1BucketLen, kD1MaxSlots, has_vision_ ? "yes" : "no",
+               cfg_.keep_vision ? "yes" : "no", d1_vis_io_aliased_ ? "yes" : "no",
+               d1_cal_.default_temp);
+  return 0;
+#endif
+}
+
+DecisionRunResult RknnEngine::run_d1_decision(
+    const nlohmann::ordered_json& req_body,
+    const std::function<bool()>& is_aborted) {
+  DecisionRunResult res;
+#ifndef NEOMIND_HAS_HF_TOKENIZER
+  (void)req_body;
+  (void)is_aborted;
+  res.http_status = 500;
+  res.error = "d1 HF tokenizer support not compiled in";
+  return res;
+#else
+  const int64_t t_start_us = now_us();
+  ParsedD1Request parsed;
+  std::string err;
+  if (!parse_d1_systemone_request(req_body, parsed, err)) {
+    res.http_status = 400;
+    res.error = std::move(err);
+    return res;
+  }
+  if (!parsed.image_data_urls.empty() && !has_vision_) {
+    res.http_status = 400;
+    res.error = "vision model not configured on this d1 decision server";
+    return res;
+  }
+
+  // Pre-decode vision cache lookup on raw data: URL bytes to skip base64 + JPEG decode on hits.
+  struct DecodedImg {
+    int w = 0;
+    int h = 0;
+    uint64_t hash = 0;
+    size_t url_len = 0;
+    bool cached = false;
+    unsigned char* pixels = nullptr;
+    DecodedImg() = default;
+    DecodedImg(const DecodedImg&) = delete;
+    DecodedImg& operator=(const DecodedImg&) = delete;
+    DecodedImg(DecodedImg&& o) noexcept
+        : w(o.w), h(o.h), hash(o.hash), url_len(o.url_len), cached(o.cached), pixels(o.pixels) {
+      o.pixels = nullptr;
+    }
+    ~DecodedImg() {
+      if (pixels) stbi_image_free(pixels);
+    }
+  };
+  const size_t n_imgs = parsed.image_data_urls.size();
+  std::vector<DecodedImg> decoded_imgs;
+  decoded_imgs.reserve(n_imgs);
+  std::vector<std::vector<uint16_t>> owned_embeds(n_imgs);
+  int cache_hits = 0;
+
+  for (size_t im = 0; im < n_imgs; ++im) {
+    const auto& url = parsed.image_data_urls[im];
+    const uint64_t h = fnv1a_64_bytes(url.data(), url.size());
+    const size_t ulen = url.size();
+    bool hit = false;
+    {
+      std::lock_guard<std::mutex> clk(d1_vis_cache_mu_);
+      for (size_t ci = 0; ci < d1_vision_cache_.size(); ++ci) {
+        if (d1_vision_cache_[ci].hash == h && d1_vision_cache_[ci].url_len == ulen) {
+          auto entry = std::move(d1_vision_cache_[ci]);
+          d1_vision_cache_.erase(d1_vision_cache_.begin() + static_cast<ptrdiff_t>(ci));
+          owned_embeds[im] = entry.embeds;
+          d1_vision_cache_.push_front(std::move(entry));
+          ++d1_vision_cache_hits_;
+          hit = true;
+          break;
+        }
+      }
+    }
+    DecodedImg d;
+    d.hash = h;
+    d.url_len = ulen;
+    if (hit) {
+      d.cached = true;
+      ++cache_hits;
+      decoded_imgs.push_back(std::move(d));
+      continue;
+    }
+
+    std::vector<uint8_t> encoded;
+    if (!base64_decode(url, encoded)) {
+      res.http_status = 400;
+      res.error = "failed to decode base64 image payload";
+      return res;
+    }
+    int iw = 0, ih = 0, ich = 0;
+    if (!stbi_info_from_memory(encoded.data(), static_cast<int>(encoded.size()), &iw, &ih, &ich) ||
+        iw <= 0 || ih <= 0) {
+      res.http_status = 400;
+      res.error = "invalid image payload (unsupported or corrupt)";
+      return res;
+    }
+    if (static_cast<int64_t>(iw) * static_cast<int64_t>(ih) > cfg_.max_image_pixels) {
+      res.http_status = 400;
+      res.error = "image resolution exceeds max allowed pixel budget";
+      return res;
+    }
+    unsigned char* pixels = stbi_load_from_memory(
+        encoded.data(), static_cast<int>(encoded.size()), &iw, &ih, &ich, 3);
+    if (!pixels) {
+      res.http_status = 400;
+      res.error = "failed to decode image pixels";
+      return res;
+    }
+    d.w = iw;
+    d.h = ih;
+    d.pixels = pixels;
+    decoded_imgs.push_back(std::move(d));
+  }
+
+  // Tokenize & pack passes on CPU before acquiring NPU gate.
+  HfTokenizerAdapter tok_view(static_cast<TokenizerHandle>(d1_hf_tok_handle_),
+                              d1_special_tokens_, tok_mu_, &d1_short_tok_cache_);
+  std::vector<D1Pass> passes;
+  if (!pack_d1_passes(tok_view, parsed, passes, err)) {
+    res.http_status = 400;
+    res.error = std::move(err);
+    return res;
+  }
+
+  if (shutting_down_.load(std::memory_order_acquire)) {
+    res.http_status = 503;
+    res.error = "server is shutting down";
+    return res;
+  }
+  if (queue_depth_.fetch_add(1, std::memory_order_acq_rel) >= cfg_.max_queue) {
+    queue_depth_.fetch_sub(1, std::memory_order_acq_rel);
+    res.http_status = 503;
+    res.error = "server busy: request queue full";
+    return res;
+  }
+
+  std::unique_lock<std::mutex> lk(gate_mu_);
+  const uint64_t my_ticket = next_ticket_++;
+  wait_queue_.push_back(my_ticket);
+  bool cancelled = false;
+  while ((engine_busy_ || wait_queue_.front() != my_ticket) &&
+         !shutting_down_.load(std::memory_order_acquire)) {
+    if (is_aborted && is_aborted()) {
+      cancelled = true;
+      break;
+    }
+    gate_cv_.wait_for(lk, std::chrono::milliseconds(50));
+  }
+  if (cancelled || shutting_down_.load(std::memory_order_acquire)) {
+    wait_queue_.erase(std::remove(wait_queue_.begin(), wait_queue_.end(), my_ticket),
+                      wait_queue_.end());
+    queue_depth_.fetch_sub(1, std::memory_order_acq_rel);
+    lk.unlock();
+    gate_cv_.notify_all();
+    res.http_status = shutting_down_.load(std::memory_order_acquire) ? 503 : 499;
+    res.error = shutting_down_.load(std::memory_order_acquire) ? "server shutting down"
+                                                               : "client disconnected";
+    return res;
+  }
+  wait_queue_.pop_front();
+  engine_busy_ = true;
+  is_busy_flag_.store(true, std::memory_order_relaxed);
+  lk.unlock();
+
+  auto release_gate = [&]() {
+    std::lock_guard<std::mutex> glk(gate_mu_);
+    engine_busy_ = false;
+    is_busy_flag_.store(false, std::memory_order_relaxed);
+    queue_depth_.fetch_sub(1, std::memory_order_acq_rel);
+    gate_cv_.notify_all();
+  };
+
+  double vision_run_ms = 0.0;
+  double text_run_ms = 0.0;
+  double readout_ms = 0.0;
+  double sync_ms = 0.0;
+
+  // Step 1: Encode uncached images directly into vision input tensor buffer.
+  std::vector<const std::vector<uint16_t>*> img_embeds(n_imgs, nullptr);
+  constexpr size_t kImgEmbedElems = static_cast<size_t>(kD1ImageTokens) * kD1HiddenDim;
+  constexpr size_t kImgEmbedBytes = kImgEmbedElems * sizeof(uint16_t);
+  constexpr size_t kVisInputBytes =
+      static_cast<size_t>(kD1VisionPatches) * kD1VisionPatchDim * sizeof(uint16_t);
+  constexpr size_t kVisCacheCap = 4;
+
+  for (size_t im = 0; im < n_imgs; ++im) {
+    const auto& di = decoded_imgs[im];
+    if (di.cached) {
+      img_embeds[im] = &owned_embeds[im];
+      continue;
+    }
+    // Re-check cache in case a concurrent request populated this entry while we waited.
+    {
+      std::lock_guard<std::mutex> clk(d1_vis_cache_mu_);
+      bool hit = false;
+      for (size_t ci = 0; ci < d1_vision_cache_.size(); ++ci) {
+        if (d1_vision_cache_[ci].hash == di.hash && d1_vision_cache_[ci].url_len == di.url_len) {
+          auto entry = std::move(d1_vision_cache_[ci]);
+          d1_vision_cache_.erase(d1_vision_cache_.begin() + static_cast<ptrdiff_t>(ci));
+          owned_embeds[im] = entry.embeds;
+          d1_vision_cache_.push_front(std::move(entry));
+          ++cache_hits;
+          ++d1_vision_cache_hits_;
+          hit = true;
+          break;
+        }
+      }
+      if (hit) {
+        img_embeds[im] = &owned_embeds[im];
+        continue;
+      }
+    }
+
+    const int64_t tv0 = now_us();
+    if (!decision_vision_loaded_) {
+      if (load_d1_vision_on_demand() != 0) {
+        release_gate();
+        res.http_status = 500;
+        res.error = "failed to load d1 vision model";
+        return res;
+      }
+    }
+    uint8_t* vis_dst = static_cast<uint8_t*>(d1_vis_ins_[0].mem->virt_addr);
+    if (!d1_preprocess_image_384_fp16(di.pixels, di.w, di.h,
+                                      reinterpret_cast<uint16_t*>(vis_dst))) {
+      if (!cfg_.keep_vision) release_d1_vision();
+      release_gate();
+      res.http_status = 500;
+      res.error = "failed to preprocess image for d1 vision encoder";
+      return res;
+    }
+    if (d1_vis_in_attrs_[0].aligned_size > kVisInputBytes) {
+      std::memset(vis_dst + kVisInputBytes, 0,
+                  d1_vis_in_attrs_[0].aligned_size - kVisInputBytes);
+    }
+    rknn3_context sync_owner = d1_vis_io_aliased_ ? ctx_ : vision_ctx_;
+    int ret = rknn3_mem_sync(vision_ctx_, d1_vis_ins_[0].mem, RKNN3_MEMORY_SYNC_TO_DEVICE);
+    if (ret != RKNN3_SUCCESS && sync_owner != vision_ctx_) {
+      ret = rknn3_mem_sync(sync_owner, d1_vis_ins_[0].mem, RKNN3_MEMORY_SYNC_TO_DEVICE);
+    }
+    if (ret == RKNN3_SUCCESS) {
+      ret = rknn3_run(vision_ctx_, d1_vis_ins_.data(), 1, d1_vis_outs_.data(), 1);
+    }
+    if (ret == RKNN3_SUCCESS) {
+      ret = rknn3_mem_sync(vision_ctx_, d1_vis_outs_[0].mem, RKNN3_MEMORY_SYNC_FROM_DEVICE);
+      if (ret != RKNN3_SUCCESS && sync_owner != vision_ctx_) {
+        ret = rknn3_mem_sync(sync_owner, d1_vis_outs_[0].mem, RKNN3_MEMORY_SYNC_FROM_DEVICE);
+      }
+    }
+    if (ret != RKNN3_SUCCESS) {
+      if (!cfg_.keep_vision) release_d1_vision();
+      release_gate();
+      res.http_status = 500;
+      res.error = "d1 vision inference failed ret=" + std::to_string(ret);
+      return res;
+    }
+    owned_embeds[im].resize(kImgEmbedElems);
+    std::memcpy(owned_embeds[im].data(), d1_vis_outs_[0].mem->virt_addr, kImgEmbedBytes);
+    if (!cfg_.keep_vision) release_d1_vision();
+    vision_run_ms += static_cast<double>(now_us() - tv0) / 1000.0;
+
+    {
+      std::lock_guard<std::mutex> clk(d1_vis_cache_mu_);
+      if (d1_vision_cache_.size() >= kVisCacheCap) d1_vision_cache_.pop_back();
+      d1_vision_cache_.push_front(D1VisionCacheEntry{di.hash, di.url_len, owned_embeds[im]});
+    }
+    img_embeds[im] = &owned_embeds[im];
+  }
+
+  // Collect per-question slot probabilities across all passes.
+  std::vector<std::vector<std::vector<double>>> q_probs(parsed.questions.size());
+  for (size_t qi = 0; qi < parsed.questions.size(); ++qi) {
+    const auto& q = parsed.questions[qi];
+    size_t ns = 1;
+    if (q.type == "choice" && q.multiple) ns = q.choice_options.size();
+    else if (q.type == "box") ns = 5;
+    else if (q.type == "boxes") ns = static_cast<size_t>(q.boxes_max) * 5;
+    q_probs[qi].resize(ns);
+  }
+
+  int total_input_tokens = 0;
+  const uint16_t* embed_table = static_cast<const uint16_t*>(embed_map_);
+  constexpr size_t kMaskBytes = static_cast<size_t>(kD1BucketLen) * kD1BucketLen * sizeof(uint16_t);
+  double prep_ms = 0.0;
+
+  // Step 2: Execute each packed S=512 pass.
+  for (const auto& pass : passes) {
+    if (is_aborted && is_aborted()) {
+      release_gate();
+      res.http_status = 499;
+      res.error = "client disconnected";
+      return res;
+    }
+    total_input_tokens += static_cast<int>(pass.token_ids.size());
+
+    // Fill inputs_embeds (IN[0]) from CPU embed.bin mmap, splicing 144-token vision runs.
+    uint16_t* ie = static_cast<uint16_t*>(d1_text_ins_[0].mem->virt_addr);
+    size_t img_cursor = 0;
+    size_t run_len = 0;
+    for (size_t t = 0; t < pass.token_ids.size(); ++t) {
+      int32_t tid = pass.token_ids[t];
+      if (tid == kD1ImageTokenId && img_cursor < img_embeds.size()) {
+        const auto& ve = *img_embeds[img_cursor];
+        std::memcpy(ie + t * kD1HiddenDim,
+                    ve.data() + run_len * kD1HiddenDim,
+                    kD1HiddenDim * sizeof(uint16_t));
+        ++run_len;
+        if (run_len == static_cast<size_t>(kD1ImageTokens)) {
+          run_len = 0;
+          ++img_cursor;
+        }
+      } else {
+        lookup_embed_row(tid, ie + t * kD1HiddenDim);
+      }
+    }
+    const size_t used_ie_bytes = pass.token_ids.size() * kD1HiddenDim * sizeof(uint16_t);
+    if (d1_text_in_attrs_[0].aligned_size > used_ie_bytes) {
+      std::memset(reinterpret_cast<uint8_t*>(ie) + used_ie_bytes, 0,
+                  d1_text_in_attrs_[0].aligned_size - used_ie_bytes);
+    }
+
+    // Fill full_attn_mask (IN[1]) and sliding_attn_mask (IN[2]) without redundant full memset.
+    uint16_t* fm = static_cast<uint16_t*>(d1_text_ins_[1].mem->virt_addr);
+    uint16_t* sm = static_cast<uint16_t*>(d1_text_ins_[2].mem->virt_addr);
+    build_d1_masks(pass, fm, sm);
+    if (d1_text_in_attrs_[1].aligned_size > kMaskBytes) {
+      std::memset(reinterpret_cast<uint8_t*>(fm) + kMaskBytes, 0,
+                  d1_text_in_attrs_[1].aligned_size - kMaskBytes);
+    }
+    if (d1_text_in_attrs_[2].aligned_size > kMaskBytes) {
+      std::memset(reinterpret_cast<uint8_t*>(sm) + kMaskBytes, 0,
+                  d1_text_in_attrs_[2].aligned_size - kMaskBytes);
+    }
+
+    // Fill slot_indices (IN[7]).
+    int32_t* sidx = static_cast<int32_t*>(d1_text_ins_[7].mem->virt_addr);
+    std::memset(sidx, 0, d1_text_in_attrs_[7].aligned_size);
+    for (size_t si = 0; si < pass.slot_positions.size(); ++si) {
+      sidx[si] = pass.slot_positions[si];
+    }
+
+    // Sync ONLY dynamic inputs (0, 1, 2, 7); RoPE tables (3..6) remain resident!
+    const int64_t ts0 = now_us();
+    const size_t kDynIdx[4] = {0, 1, 2, 7};
+    for (size_t idx : kDynIdx) {
+      int ret = rknn3_mem_sync(ctx_, d1_text_ins_[idx].mem, RKNN3_MEMORY_SYNC_TO_DEVICE);
+      if (ret != RKNN3_SUCCESS) {
+        release_gate();
+        res.http_status = 500;
+        res.error = "d1 sync to device failed ret=" + std::to_string(ret);
+        return res;
+      }
+    }
+    sync_ms += static_cast<double>(now_us() - ts0) / 1000.0;
+
+    const int64_t tt0 = now_us();
+    int ret = rknn3_run(ctx_, d1_text_ins_.data(), 8, d1_text_outs_.data(), 1);
+    if (ret == RKNN3_SUCCESS) {
+      ret = rknn3_mem_sync(ctx_, d1_text_outs_[0].mem, RKNN3_MEMORY_SYNC_FROM_DEVICE);
+    }
+    text_run_ms += static_cast<double>(now_us() - tt0) / 1000.0;
+    if (ret != RKNN3_SUCCESS) {
+      release_gate();
+      res.http_status = 500;
+      res.error = "d1 text inference failed ret=" + std::to_string(ret);
+      return res;
+    }
+
+    // Batched NEON sparse CPU readout on slot_hidden [32, 2048] FP16.
+    const int64_t tr0 = now_us();
+    const uint16_t* sh = static_cast<const uint16_t*>(d1_text_outs_[0].mem->virt_addr);
+    std::vector<float> temps(pass.slots.size(), 1.0f);
+    for (size_t si = 0; si < pass.slots.size(); ++si) {
+      temps[si] = parsed.has_temperature_override
+                      ? parsed.temperature_override
+                      : d1_cal_.temperature_for(pass.slots[si].cal_kind, pass.slots[si].cal_card);
+    }
+    std::vector<std::vector<double>> slot_probs;
+    if (!compute_d1_batch_slot_probs(sh, embed_table, static_cast<size_t>(kD1VocabSize),
+                                     static_cast<size_t>(kD1HiddenDim), pass.slots, temps,
+                                     slot_probs, err)) {
+      release_gate();
+      res.http_status = 500;
+      res.error = std::move(err);
+      return res;
+    }
+    for (size_t si = 0; si < pass.slots.size(); ++si) {
+      const auto& slot = pass.slots[si];
+      q_probs[slot.question_index][slot.sub_index] = std::move(slot_probs[si]);
+    }
+    readout_ms += static_cast<double>(now_us() - tr0) / 1000.0;
+  }
+
+  nlohmann::ordered_json answers = nlohmann::ordered_json::object();
+  for (size_t qi = 0; qi < parsed.questions.size(); ++qi) {
+    nlohmann::ordered_json ans;
+    if (!build_d1_answer(parsed.questions[qi], q_probs[qi], d1_cal_,
+                         parsed.score_readout, parsed.abstain_below, ans, err)) {
+      release_gate();
+      res.http_status = 500;
+      res.error = std::move(err);
+      return res;
+    }
+    answers[parsed.questions[qi].key] = std::move(ans);
+  }
+
+  const uint64_t seq = ++decision_seq_;
+  const double total_ms = static_cast<double>(now_us() - t_start_us) / 1000.0;
+  prep_ms = std::max(0.0, total_ms - vision_run_ms - sync_ms - text_run_ms - readout_ms);
+  std::fprintf(stderr,
+               "[d1-sysone %llu] passes=%zu questions=%zu images=%zu cache_hits=%d tokens=%d "
+               "prep=%.1fms vis=%.1fms sync=%.1fms text=%.1fms readout=%.1fms total=%.1fms\n",
+               static_cast<unsigned long long>(seq), passes.size(),
+               parsed.questions.size(), decoded_imgs.size(), cache_hits,
+               total_input_tokens, prep_ms, vision_run_ms, sync_ms, text_run_ms, readout_ms, total_ms);
+
+  release_gate();
+
+  res.http_status = 200;
+  res.body = {
+      {"id", "sysone-d1-" + std::to_string(seq)},
+      {"model", cfg_.model_alias},
+      {"answers", std::move(answers)},
+      {"usage", {{"input_tokens", total_input_tokens}, {"output_tokens", 0}}},
+      {"timings",
+       {
+           {"passes", passes.size()},
+           {"n_fields", parsed.questions.size()},
+           {"vision_cache_hits", cache_hits},
+           {"prep_ms", prep_ms},
+           {"vision_run_ms", vision_run_ms},
+           {"sync_ms", sync_ms},
+           {"text_run_ms", text_run_ms},
+           {"readout_ms", readout_ms},
+           {"total_ms", total_ms},
+       }},
+  };
+  return res;
+#endif
 }
 
 }  // namespace neomind_rkllm

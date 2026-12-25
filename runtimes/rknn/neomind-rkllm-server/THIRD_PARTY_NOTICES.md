@@ -19,6 +19,10 @@ from CamThink.
    - License: MIT License / Public Domain
    - Source: https://github.com/nothings/stb
 
+4. **mlc-ai/tokenizers-cpp** (`tokenizers_c.h`, `libtokenizers_c.a`, vendored via `airockchip/rknn3-model-zoo`)
+   - License: Apache License, Version 2.0
+   - Source: https://github.com/mlc-ai/tokenizers-cpp
+
 ## Dynamic Linking Notice (Target Device OS Libraries)
 
 This distribution archive contains ONLY the CamThink `neomind-rkllm-server`

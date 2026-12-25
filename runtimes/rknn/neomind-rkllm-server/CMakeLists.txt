@@ -3,6 +3,7 @@
 # Commercial use on non-CamThink hardware requires written authorization from CamThink.
 cmake_minimum_required(VERSION 3.16)
 project(neomind_rkllm_server CXX)
+find_package(Threads REQUIRED)
 
 set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -16,6 +17,8 @@ set(RKNN3_INCLUDE_DIR "" CACHE PATH "Path containing rknn3_api.h and float16.h")
 set(RKNN3_API_LIB "" CACHE FILEPATH "Path to librknn3_api.so")
 set(TOKENIZER_INCLUDE_DIR "" CACHE PATH "Path containing Tokenizer.h")
 set(TOKENIZER_LIB "" CACHE FILEPATH "Path to libtokenizer.a")
+set(TOKENIZERS_C_INCLUDE_DIR "" CACHE PATH "Path containing tokenizers_c.h")
+set(TOKENIZERS_C_LIB "" CACHE FILEPATH "Path to libtokenizers_c.a")
 set(STB_INCLUDE_DIR "" CACHE PATH "Path containing stb_image.h")
 
 if(RKNN3_MODEL_ZOO)
@@ -34,6 +37,12 @@ if(RKNN3_MODEL_ZOO)
   if(NOT TOKENIZER_LIB)
     set(TOKENIZER_LIB "${RKNN3_MODEL_ZOO}/3rdparty/tokenizer/lib/Linux/aarch64/libtokenizer.a")
   endif()
+  if(NOT TOKENIZERS_C_INCLUDE_DIR AND EXISTS "${RKNN3_MODEL_ZOO}/3rdparty/tokenizers-cpp/include/tokenizers_c.h")
+    set(TOKENIZERS_C_INCLUDE_DIR "${RKNN3_MODEL_ZOO}/3rdparty/tokenizers-cpp/include")
+  endif()
+  if(NOT TOKENIZERS_C_LIB AND EXISTS "${RKNN3_MODEL_ZOO}/3rdparty/tokenizers-cpp/Linux/aarch64/libtokenizers_c.a")
+    set(TOKENIZERS_C_LIB "${RKNN3_MODEL_ZOO}/3rdparty/tokenizers-cpp/Linux/aarch64/libtokenizers_c.a")
+  endif()
   # Link only librknn3_api.so: it dlopen()s librknn3_api_rkcp.so (PCIe RK1828)
   # or librknn3_api_native.so (on-chip RK3572) at runtime, avoiding a hard
   # DT_NEEDED dependency on librknn3_api_rkcp.so on pure RK3572 systems.
@@ -49,11 +58,15 @@ endif()
 add_library(neomind_rkllm_core STATIC
   src/chat_prompt.cpp
   src/decision_prompt.cpp
+  src/d1_decision.cpp
   src/stream_parser.cpp
 )
 target_include_directories(neomind_rkllm_core PUBLIC
   ${CMAKE_CURRENT_SOURCE_DIR}/src
   ${JSON_INCLUDE_DIR}
+)
+target_link_libraries(neomind_rkllm_core PUBLIC
+  Threads::Threads
 )
 target_compile_options(neomind_rkllm_core PRIVATE
   -O3 -Wall -Wextra
@@ -85,7 +98,14 @@ if(BUILD_SERVER)
     ${RKNN3_API_LIB}
     pthread
     dl
+    m
   )
+  if(TOKENIZERS_C_INCLUDE_DIR AND TOKENIZERS_C_LIB)
+    target_include_directories(neomind-rkllm-server PRIVATE ${TOKENIZERS_C_INCLUDE_DIR})
+    target_link_libraries(neomind-rkllm-server PRIVATE ${TOKENIZERS_C_LIB})
+    target_compile_definitions(neomind-rkllm-server PRIVATE NEOMIND_HAS_HF_TOKENIZER=1)
+    message(STATUS "HF tokenizer enabled via ${TOKENIZERS_C_LIB}")
+  endif()
   target_compile_options(neomind-rkllm-server PRIVATE
     -O3 -Wall -Wextra
     $<$<AND:$<PLATFORM_ID:Linux>,$<STREQUAL:${CMAKE_SYSTEM_PROCESSOR},aarch64>>:-mtune=cortex-a73.cortex-a53>
@@ -120,6 +140,17 @@ if(BUILD_TESTS)
   target_link_libraries(test_decision_prompt PRIVATE neomind_rkllm_core)
   target_compile_options(test_decision_prompt PRIVATE -O3 -Wall -Wextra)
   add_test(NAME test_decision_prompt COMMAND test_decision_prompt)
+
+  add_executable(test_d1_decision
+    tests/test_d1_decision.cpp
+  )
+  target_include_directories(test_d1_decision PRIVATE
+    ${CMAKE_CURRENT_SOURCE_DIR}/src
+    ${JSON_INCLUDE_DIR}
+  )
+  target_link_libraries(test_d1_decision PRIVATE neomind_rkllm_core)
+  target_compile_options(test_d1_decision PRIVATE -O3 -Wall -Wextra)
+  add_test(NAME test_d1_decision COMMAND test_d1_decision)
 
   if(RKNN3_INCLUDE_DIR)
     add_executable(test_components

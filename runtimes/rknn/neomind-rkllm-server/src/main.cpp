@@ -36,6 +36,8 @@ void print_usage(const char* prog) {
                "--embed <file.bin> [--rope <file.safetensors>] [--vision <vit.rknn>] [options]\n"
                "  --device-id <id>          RKNN3 device ID or 'native' (default: 0001:11:00.0)\n"
                "  --mode <chat|decision>    Server mode: chat (default) or SystemOne decision\n"
+               "  --decision-arch <arch>    Decision architecture: auto|intern|d1 (default: auto)\n"
+               "  --calibration <file>      Optional calibration.json for d1 decision models\n"
                "  --decision-temp <f>       Default calibration temperature in decision mode (default: 2.7478)\n"
                "  --decision-incremental on|off  Reuse session + incremental KV across fields (default: on)\n"
                "  --keep-vision on|off      Keep vision model resident in decision mode (default: off)\n"
@@ -257,8 +259,18 @@ int main(int argc, char** argv) {
         std::fprintf(stderr, "invalid --mode '%s' (expected chat|decision)\n", cfg.mode.c_str());
         return 2;
       }
+    } else if (arg == "--decision-arch") {
+      cfg.decision_arch = need_val(arg.c_str());
+      if (cfg.decision_arch != "auto" && cfg.decision_arch != "intern" && cfg.decision_arch != "d1") {
+        std::fprintf(stderr, "invalid --decision-arch '%s' (expected auto|intern|d1)\n",
+                     cfg.decision_arch.c_str());
+        return 2;
+      }
+    } else if (arg == "--calibration") {
+      cfg.calibration_path = need_val(arg.c_str());
     } else if (arg == "--decision-temp") {
       cfg.decision_temp = std::strtof(need_val(arg.c_str()), nullptr);
+      cfg.decision_temp_explicit = true;
       if (!(cfg.decision_temp > 0.0f) || !std::isfinite(cfg.decision_temp)) {
         std::fprintf(stderr, "invalid --decision-temp (expected finite float > 0)\n");
         return 2;

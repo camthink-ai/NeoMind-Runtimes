@@ -560,7 +560,9 @@ void HttpServer::handle_client(int client_fd) {
       };
       if (engine_.is_decision_mode()) {
         architecture["decision_primitives"] =
-            nlohmann::json::array({"noul", "choice", "score"});
+            engine_.is_d1_decision()
+                ? nlohmann::json::array({"noul", "choice", "score", "number", "box", "boxes"})
+                : nlohmann::json::array({"noul", "choice", "score"});
       }
       nlohmann::json resp = {
           {"object", "list"},
@@ -614,9 +616,13 @@ void HttpServer::handle_client(int client_fd) {
            }},
       };
       if (engine_.is_decision_mode()) {
-        props["decision_temp"] = cfg_.decision_temp;
-        props["decision_incremental"] = cfg_.decision_incremental;
-        props["decision_primitives"] = nlohmann::json::array({"noul", "choice", "score"});
+        props["decision_arch"] = engine_.is_d1_decision() ? "d1" : "intern";
+        props["decision_temp"] = engine_.decision_temp();
+        props["decision_incremental"] = engine_.is_d1_decision() ? false : cfg_.decision_incremental;
+        props["decision_primitives"] =
+            engine_.is_d1_decision()
+                ? nlohmann::json::array({"noul", "choice", "score", "number", "box", "boxes"})
+                : nlohmann::json::array({"noul", "choice", "score"});
       }
       send_json_response(client_fd, 200, "OK", props, reply_keep_alive);
       if (!reply_keep_alive) return;
