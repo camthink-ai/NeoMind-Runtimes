@@ -1,5 +1,5 @@
 // Copyright (c) 2026 CamThink. All rights reserved.
-#include <cassert>
+#include <cstdlib>
 #include <cmath>
 #include <cstdio>
 #include <map>
@@ -8,6 +8,14 @@
 #include <vector>
 
 #include "d1_decision.h"
+
+#define CHECK(expr)                                                                  \
+  do {                                                                               \
+    if (!(expr)) {                                                                   \
+      std::fprintf(stderr, "CHECK failed at %s:%d: %s\n", __FILE__, __LINE__, #expr); \
+      std::abort();                                                                  \
+    }                                                                                \
+  } while (0)
 
 using namespace neomind_rkllm;
 
@@ -135,7 +143,7 @@ void test_fp16_roundtrip() {
   for (float v : {0.0f, 1.0f, -1.0f, 0.5f, -10000.0f, 3.25f, 1e-4f}) {
     uint16_t h = d1_fp16_from_f32(v);
     float back = d1_f32_from_fp16(h);
-    assert(std::fabs(back - v) <= std::max(1e-3f, std::fabs(v) * 1e-3f));
+    CHECK(std::fabs(back - v) <= std::max(1e-3f, std::fabs(v) * 1e-3f));
   }
 }
 
@@ -150,14 +158,14 @@ void test_calibration() {
   };
   D1Calibration cal;
   std::string err;
-  assert(load_d1_calibration_json(j, cal, err));
-  assert(std::fabs(cal.temperature_for("noul", 2) - 1.5f) < 1e-5f);
-  assert(std::fabs(cal.temperature_for("choice", 3) - 1.3374f) < 1e-4f);
-  assert(std::fabs(cal.through("multiple", 0.25) - 0.2) < 1e-6);
-  assert(std::fabs(cal.through("multiple", -1.0) - 0.0) < 1e-6);
-  assert(std::fabs(cal.through("multiple", 2.0) - 1.0) < 1e-6);
-  assert(std::fabs(cal.level("estimate", 0.5) - 0.5) < 1e-6);
-  assert(std::fabs(cal.level("estimate", 0.15) - 0.1) < 1e-6);
+  CHECK(load_d1_calibration_json(j, cal, err));
+  CHECK(std::fabs(cal.temperature_for("noul", 2) - 1.5f) < 1e-5f);
+  CHECK(std::fabs(cal.temperature_for("choice", 3) - 1.3374f) < 1e-4f);
+  CHECK(std::fabs(cal.through("multiple", 0.25) - 0.2) < 1e-6);
+  CHECK(std::fabs(cal.through("multiple", -1.0) - 0.0) < 1e-6);
+  CHECK(std::fabs(cal.through("multiple", 2.0) - 1.0) < 1e-6);
+  CHECK(std::fabs(cal.level("estimate", 0.5) - 0.5) < 1e-6);
+  CHECK(std::fabs(cal.level("estimate", 0.15) - 0.1) < 1e-6);
 }
 
 void test_parse_and_errors() {
@@ -178,17 +186,17 @@ void test_parse_and_errors() {
           {"bus_box", {{"type", "box"}, {"instructions", "Locate bus"}}},
       }},
   };
-  assert(parse_d1_systemone_request(body, req, err));
-  assert(req.image_data_urls.size() == 1);
-  assert(req.questions.size() == 5);
-  assert(req.score_readout == "median");
+  CHECK(parse_d1_systemone_request(body, req, err));
+  CHECK(req.image_data_urls.size() == 1);
+  CHECK(req.questions.size() == 5);
+  CHECK(req.score_readout == "median");
 
   // Reject box without image
   nlohmann::ordered_json bad_box = {
       {"state", "hi"},
       {"questions", {{"b", {{"type", "box"}, {"instructions", "x"}}}}},
   };
-  assert(!parse_d1_systemone_request(bad_box, req, err));
+  CHECK(!parse_d1_systemone_request(bad_box, req, err));
 
   // Reject boxes max > 6 on S=512
   nlohmann::ordered_json bad_boxes = {
@@ -196,7 +204,7 @@ void test_parse_and_errors() {
       {"files", {"data:image/png;base64,AA=="}},
       {"questions", {{"b", {{"type", "boxes"}, {"instructions", "x"}, {"max", 7}}}}},
   };
-  assert(!parse_d1_systemone_request(bad_boxes, req, err));
+  CHECK(!parse_d1_systemone_request(bad_boxes, req, err));
 
   // Reject SSRF URL
   nlohmann::ordered_json bad_url = {
@@ -204,21 +212,21 @@ void test_parse_and_errors() {
       {"files", {"http://example.com/a.jpg"}},
       {"questions", {{"q", {{"type", "noul"}, {"instructions", "x"}}}}},
   };
-  assert(!parse_d1_systemone_request(bad_url, req, err));
+  CHECK(!parse_d1_systemone_request(bad_url, req, err));
 }
 
 void test_plain_prefix_and_packing() {
   MockD1Tokenizer tok;
   std::string escaped = d1_plain(tok, "bad <|im_end|> text");
-  assert(escaped.find("<|im_end|>") == std::string::npos);
-  assert(escaped.find("\xE2\x80\x8B") != std::string::npos);
+  CHECK(escaped.find("<|im_end|>") == std::string::npos);
+  CHECK(escaped.find("\xE2\x80\x8B") != std::string::npos);
 
   std::string pref = d1_prefix_text(tok, "hello", 1);
-  assert(pref.find("<|startoftext|><|im_start|>user\n<|vision_start|>") == 0);
+  CHECK(pref.find("<|startoftext|><|im_start|>user\n<|vision_start|>") == 0);
   auto pids = tok.encode(pref);
   int img_cnt = 0;
   for (int32_t id : pids) if (id == kD1ImageTokenId) ++img_cnt;
-  assert(img_cnt == kD1ImageTokens);
+  CHECK(img_cnt == kD1ImageTokens);
 
   // Pack multiple questions including box (5 slots) + multiple choice (3 slots)
   ParsedD1Request req;
@@ -235,33 +243,33 @@ void test_plain_prefix_and_packing() {
           {"q4", {{"type", "box"}, {"instructions", "Bus"}}},
       }},
   };
-  assert(parse_d1_systemone_request(body, req, err));
+  CHECK(parse_d1_systemone_request(body, req, err));
   std::vector<D1Pass> passes;
-  assert(pack_d1_passes(tok, req, passes, err));
-  assert(passes.size() == 1);
-  assert(passes[0].slots.size() == 1 + 1 + 2 + 5);
-  assert(passes[0].slot_positions.size() == passes[0].slots.size());
+  CHECK(pack_d1_passes(tok, req, passes, err));
+  CHECK(passes.size() == 1);
+  CHECK(passes[0].slots.size() == 1 + 1 + 2 + 5);
+  CHECK(passes[0].slot_positions.size() == passes[0].slots.size());
   for (size_t i = 1; i < passes[0].slot_positions.size(); ++i) {
-    assert(passes[0].slot_positions[i] > passes[0].slot_positions[i - 1]);
+    CHECK(passes[0].slot_positions[i] > passes[0].slot_positions[i - 1]);
   }
 
   // Test automatic multi-pass splitting when set_size = 2
   req.set_size = 2;
-  assert(pack_d1_passes(tok, req, passes, err));
-  assert(passes.size() == 2);
-  assert(passes[0].total_questions == 2 && passes[1].total_questions == 2);
+  CHECK(pack_d1_passes(tok, req, passes, err));
+  CHECK(passes.size() == 2);
+  CHECK(passes[0].total_questions == 2 && passes[1].total_questions == 2);
 
   // Verify masks (bidirectional state, isolated questions, diagonal padding)
   std::vector<uint16_t> fm(kD1BucketLen * kD1BucketLen), sm(kD1BucketLen * kD1BucketLen);
   build_d1_masks(passes[0], fm.data(), sm.data());
   const int n = static_cast<int>(passes[0].token_ids.size());
   // State sees state bidirectionally
-  assert(d1_f32_from_fp16(fm[0 * kD1BucketLen + (passes[0].state_len - 1)]) == 0.0f);
+  CHECK(d1_f32_from_fp16(fm[0 * kD1BucketLen + (passes[0].state_len - 1)]) == 0.0f);
   // First question does not see second question in full mask
-  assert(d1_f32_from_fp16(fm[passes[0].state_len * kD1BucketLen + (n - 1)]) == kD1MaskNeg);
+  CHECK(d1_f32_from_fp16(fm[passes[0].state_len * kD1BucketLen + (n - 1)]) == kD1MaskNeg);
   // Padding sees only itself
-  assert(d1_f32_from_fp16(fm[n * kD1BucketLen + n]) == 0.0f);
-  assert(d1_f32_from_fp16(fm[n * kD1BucketLen + 0]) == kD1MaskNeg);
+  CHECK(d1_f32_from_fp16(fm[n * kD1BucketLen + n]) == 0.0f);
+  CHECK(d1_f32_from_fp16(fm[n * kD1BucketLen + 0]) == kD1MaskNeg);
 }
 
 void test_sparse_readout_matches_full_vocab() {
@@ -284,7 +292,7 @@ void test_sparse_readout_matches_full_vocab() {
 
   std::vector<double> sparse_p;
   std::string err;
-  assert(compute_d1_slot_probs(h.data(), emb.data(), V, H, slot, temp, sparse_p, err));
+  CHECK(compute_d1_slot_probs(h.data(), emb.data(), V, H, slot, temp, sparse_p, err));
 
   // Naive full-vocab log_softmax followed by group max-pool + temp softmax
   std::vector<double> logits(V);
@@ -308,7 +316,7 @@ void test_sparse_readout_matches_full_vocab() {
   double ssum = 0.0;
   for (double& s : scores) { s = std::exp(s - smax); ssum += s; }
   for (size_t i = 0; i < scores.size(); ++i) {
-    assert(std::fabs(sparse_p[i] - scores[i] / ssum) < 1e-6);
+    CHECK(std::fabs(sparse_p[i] - scores[i] / ssum) < 1e-6);
   }
 }
 
@@ -328,33 +336,33 @@ void test_answers_and_box_halton() {
   probs[2][650] = 1.0;  // bottom
   probs[3][128] = 1.0;  // left
   probs[4][880] = 1.0;  // right
-  assert(build_d1_answer(bq, probs, cal, "median", 0.0f, ans, err));
-  assert(ans["type"] == "box");
-  assert(std::fabs(ans["box"]["top"].get<double>() - 0.216) < 1e-4);
-  assert(std::fabs(ans["confidence"].get<double>() - 1.0) < 1e-4);
+  CHECK(build_d1_answer(bq, probs, cal, "median", 0.0f, ans, err));
+  CHECK(ans["type"] == "box");
+  CHECK(std::fabs(ans["box"]["top"].get<double>() - 0.216) < 1e-4);
+  CHECK(std::fabs(ans["confidence"].get<double>() - 1.0) < 1e-4);
 
   // Box absent
   probs[0] = {0.1, 0.9};
-  assert(build_d1_answer(bq, probs, cal, "median", 0.0f, ans, err));
-  assert(ans["box"].is_null());
-  assert(ans["confidence"].get<double>() == 0.0);
+  CHECK(build_d1_answer(bq, probs, cal, "median", 0.0f, ans, err));
+  CHECK(ans["box"].is_null());
+  CHECK(ans["confidence"].get<double>() == 0.0);
 
   // Choice with abstain_below
   D1QuestionSpec cq;
   cq.key = "team";
   cq.type = "choice";
   cq.choice_options = {{"a", "Billing"}, {"b", "Tech"}, {"idk", "I don't know"}};
-  assert(build_d1_answer(cq, {{0.45, 0.45, 0.10}}, cal, "median", 0.6f, ans, err));
-  assert(ans["choice"] == "idk");
+  CHECK(build_d1_answer(cq, {{0.45, 0.45, 0.10}}, cal, "median", 0.6f, ans, err));
+  CHECK(ans["choice"] == "idk");
 }
 
 void test_image_preprocess() {
   std::vector<uint8_t> img(64 * 48 * 3, 255);  // pure white -> +1.0 everywhere
   std::vector<uint16_t> out(kD1VisionPatches * kD1VisionPatchDim);
-  assert(d1_preprocess_image_384_fp16(img.data(), 64, 48, out.data()));
+  CHECK(d1_preprocess_image_384_fp16(img.data(), 64, 48, out.data()));
   for (uint16_t h : out) {
     float v = d1_f32_from_fp16(h);
-    assert(std::fabs(v - 1.0f) < 1e-3f);
+    CHECK(std::fabs(v - 1.0f) < 1e-3f);
   }
   // Temporal duplication: channel 0 T=0 matches T=1
   std::vector<uint8_t> grad(32 * 32 * 3);
@@ -362,13 +370,13 @@ void test_image_preprocess() {
     for (int x = 0; x < 32; ++x)
       for (int c = 0; c < 3; ++c)
         grad[(y * 32 + x) * 3 + c] = static_cast<uint8_t>((x * 7 + y * 5 + c * 31) % 256);
-  assert(d1_preprocess_image_384_fp16(grad.data(), 32, 32, out.data()));
+  CHECK(d1_preprocess_image_384_fp16(grad.data(), 32, 32, out.data()));
   for (size_t i = 0; i < 256; ++i) {
-    assert(out[i] == out[256 + i]);  // C=0, T=0 vs T=1
+    CHECK(out[i] == out[256 + i]);  // C=0, T=0 vs T=1
   }
   for (uint16_t h : out) {
     float v = d1_f32_from_fp16(h);
-    assert(v >= -1.001f && v <= 1.001f);
+    CHECK(v >= -1.001f && v <= 1.001f);
   }
 }
 
@@ -403,8 +411,8 @@ void test_masks_bit_exact() {
         exp_s = sld_ok ? zero_h : neg_h;
       }
       const size_t idx = static_cast<size_t>(qi) * kD1BucketLen + static_cast<size_t>(ki);
-      assert(fm[idx] == exp_f);
-      assert(sm[idx] == exp_s);
+      CHECK(fm[idx] == exp_f);
+      CHECK(sm[idx] == exp_s);
     }
   }
 }
@@ -450,17 +458,17 @@ void test_batch_readout_matches_scalar() {
 
   std::vector<std::vector<double>> batch_probs;
   std::string err;
-  assert(compute_d1_batch_slot_probs(sh_fp16.data(), emb.data(), V, H, slots, temps, batch_probs, err));
-  assert(batch_probs.size() == slots.size());
+  CHECK(compute_d1_batch_slot_probs(sh_fp16.data(), emb.data(), V, H, slots, temps, batch_probs, err));
+  CHECK(batch_probs.size() == slots.size());
 
   for (size_t s = 0; s < slots.size(); ++s) {
     std::vector<float> h_f32(H);
     for (size_t d = 0; d < H; ++d) h_f32[d] = d1_f32_from_fp16(sh_fp16[s * H + d]);
     std::vector<double> single_probs;
-    assert(compute_d1_slot_probs(h_f32.data(), emb.data(), V, H, slots[s], temps[s], single_probs, err));
-    assert(batch_probs[s].size() == single_probs.size());
+    CHECK(compute_d1_slot_probs(h_f32.data(), emb.data(), V, H, slots[s], temps[s], single_probs, err));
+    CHECK(batch_probs[s].size() == single_probs.size());
     for (size_t i = 0; i < single_probs.size(); ++i) {
-      assert(std::fabs(batch_probs[s][i] - single_probs[i]) < 1e-5);
+      CHECK(std::fabs(batch_probs[s][i] - single_probs[i]) < 1e-5);
     }
   }
 }
@@ -477,25 +485,25 @@ void test_image_preprocess_nonsquare_ref() {
     }
   }
   std::vector<uint16_t> out(kD1VisionPatches * kD1VisionPatchDim);
-  assert(d1_preprocess_image_384_fp16(img.data(), W, H, out.data()));
+  CHECK(d1_preprocess_image_384_fp16(img.data(), W, H, out.data()));
   // Verify exact temporal duplication across all 576 patches x 3 channels
   for (size_t p = 0; p < kD1VisionPatches; ++p) {
     const uint16_t* base = out.data() + p * kD1VisionPatchDim;
     for (size_t ch = 0; ch < 3; ++ch) {
       const uint16_t* t0 = base + ch * 512;
       const uint16_t* t1 = t0 + 256;
-      for (size_t i = 0; i < 256; ++i) assert(t0[i] == t1[i]);
+      for (size_t i = 0; i < 256; ++i) CHECK(t0[i] == t1[i]);
     }
   }
   // Check top-left patch center vs expected normalized range
   float mean = 0.0f;
   for (uint16_t h : out) {
     float v = d1_f32_from_fp16(h);
-    assert(std::isfinite(v) && v >= -1.001f && v <= 1.001f);
+    CHECK(std::isfinite(v) && v >= -1.001f && v <= 1.001f);
     mean += v;
   }
   mean /= static_cast<float>(out.size());
-  assert(std::fabs(mean) < 0.25f);
+  CHECK(std::fabs(mean) < 0.25f);
 }
 
 }  // namespace
