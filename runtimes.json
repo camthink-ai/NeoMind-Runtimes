@@ -16,14 +16,14 @@
    "sha256": "319f8eed00179089821119a1a2d5e5a5f205dcd25d7d5cf4cc96058083fb1ba6"
   },
   "rknn3": {
-   "tag": "v0.5.7",
-   "asset": "neomind-rkllm-server-v0.5.7-linux-aarch64-rknn3.tar.gz",
-   "sha256": "9399495caf81150d39107cc8577dcd61877e4d6565b04ae654631aa6004676a2"
+   "tag": "v0.5.8",
+   "asset": "neomind-rkllm-server-v0.5.8-linux-aarch64-rknn3.tar.gz",
+   "sha256": "9f67cfa80a0ed9912b9c31c4626e227d8768a58dba74778c7049033d044645ec"
   }
  },
  "notes": {
-  "zh": "llama.cpp 保持 b13683（ggml v1.3.0，含新版 d1-2B / 跨 slot 前缀共享 / Metal 与 CUDA 加速）；RKNN3 升级至 v0.5.7（System One 增量多问题 prefill、/v1/decisions 别名，以及 decision_primitives / meta.n_ctx / score_readout / abstain_below / set_size / state=null 配图等全量协议对齐）。",
-  "en": "llama.cpp remains at b13683 (ggml v1.3.0, d1-2B support, cross-slot shared prefix, Metal & CUDA speedups); updates RKNN3 to v0.5.7 (incremental multi-question System One prefill, /v1/decisions alias, and full protocol alignment for decision_primitives, meta.n_ctx, score_readout, abstain_below, set_size, and image-only null state)."
+  "zh": "llama.cpp 保持 b13683（ggml v1.3.0，含新版 d1-2B / 跨 slot 前缀共享 / Metal 与 CUDA 加速）；RKNN3 升级至 v0.5.8（原生 KV-free LiquidAI/d1-2B 决策后端，完整支持 noul/choice/score/number/box/boxes 6 大原语、shared-internal + aliased I/O 与 Spark-X2.6-1.7B 64K 共存、解码前视觉缓存及 ARMv8.0-A NEON 批量 readout，并修复 /props decision_temp 同步）。",
+  "en": "llama.cpp remains at b13683 (ggml v1.3.0, d1-2B support, cross-slot shared prefix, Metal & CUDA speedups); updates RKNN3 to v0.5.8 (native KV-free LiquidAI/d1-2B decision backend with all 6 primitives noul/choice/score/number/box/boxes, shared-internal + aliased I/O co-residency with Spark-X2.6-1.7B 64K, pre-decode vision cache, ARMv8.0-A NEON batched readout, and /props decision_temp sync fix)."
  },
  "min_platform": "0.0.1"
 }
