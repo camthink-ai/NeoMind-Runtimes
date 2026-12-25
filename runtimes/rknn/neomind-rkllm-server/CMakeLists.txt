@@ -3,6 +3,7 @@
 # Commercial use on non-CamThink hardware requires written authorization from CamThink.
 cmake_minimum_required(VERSION 3.16)
 project(neomind_rkllm_server CXX)
+set(THREADS_PREFER_PTHREAD_FLAG ON)
 find_package(Threads REQUIRED)
 
 set(CMAKE_CXX_STANDARD 17)
@@ -67,6 +68,13 @@ target_include_directories(neomind_rkllm_core PUBLIC
 )
 target_link_libraries(neomind_rkllm_core PUBLIC
   Threads::Threads
+  $<$<PLATFORM_ID:Linux>:pthread>
+)
+target_compile_options(neomind_rkllm_core PUBLIC
+  $<$<PLATFORM_ID:Linux>:-pthread>
+)
+target_link_options(neomind_rkllm_core PUBLIC
+  $<$<PLATFORM_ID:Linux>:-pthread>
 )
 target_compile_options(neomind_rkllm_core PRIVATE
   -O3 -Wall -Wextra
