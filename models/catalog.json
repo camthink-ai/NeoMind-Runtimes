@@ -1,5 +1,5 @@
 {
-    "catalog_version": 22,
+    "catalog_version": 23,
     "schema": "neomind-model-catalog/v1",
     "models": [
         {
@@ -170,6 +170,31 @@
                 "size_bytes": 115923744
             },
             "notes": "Apache-2.0 · Multimodal (Text+Vision) System One decision companion · Qwen3.5-0.8B · ~1.14GB · >= b12977",
+            "recommended": false
+        },
+        {
+            "id": "d1-2b",
+            "name": "LiquidAI d1-2B (2B Decision)",
+            "file_name": "d1-2b-q8_0.gguf",
+            "sha256": "21ae6d9eb6cbb9f5817786b95f3b08f9ea307abef91acc7726ce852c4d7fa687",
+            "quant": "q8_0",
+            "role": "decision",
+            "min_runtime": "b13377",
+            "hf_repo": "LiquidAI/d1-2B-GGUF",
+            "hf_file": "d1-2B-Q8_0.gguf",
+            "size_bytes": 1846242048,
+            "default_ctx": 8192,
+            "max_ctx": 65536,
+            "default_thinking": false,
+            "min_ram_mb": 4096,
+            "mmproj": {
+                "file_name": "mmproj-d1-2b-q8_0.gguf",
+                "sha256": "577bf3ff355e0d68c3c6e06897e4aa3554b371114e063aabc8c8839fc2f3eecc",
+                "hf_repo": "LiquidAI/d1-2B-GGUF",
+                "hf_file": "mmproj-d1-2B-Q8_0.gguf",
+                "size_bytes": 203031872
+            },
+            "notes": "LFM Open License v1.0 · Multimodal System One decision companion (noul/choice/score/number/box/boxes) · LFM3-VL-2B · ~2.05GB · >= b13377",
             "recommended": false
         },
         {
