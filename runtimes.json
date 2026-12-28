@@ -16,14 +16,14 @@
    "sha256": "319f8eed00179089821119a1a2d5e5a5f205dcd25d7d5cf4cc96058083fb1ba6"
   },
   "rknn3": {
-   "tag": "v0.5.8",
-   "asset": "neomind-rkllm-server-v0.5.8-linux-aarch64-rknn3.tar.gz",
-   "sha256": "9f67cfa80a0ed9912b9c31c4626e227d8768a58dba74778c7049033d044645ec"
+   "tag": "v0.5.9",
+   "asset": "neomind-rkllm-server-v0.5.9-linux-aarch64-rknn3.tar.gz",
+   "sha256": "10d2ede35e0ba7482447d26d2cf5a83ddd0b252b264bc994197e4d91e1421a0c"
   }
  },
  "notes": {
-  "zh": "llama.cpp 保持 b13683（ggml v1.3.0，含新版 d1-2B / 跨 slot 前缀共享 / Metal 与 CUDA 加速）；RKNN3 升级至 v0.5.8（原生 KV-free LiquidAI/d1-2B 决策后端，完整支持 noul/choice/score/number/box/boxes 6 大原语、shared-internal + aliased I/O 与 Spark-X2.6-1.7B 64K 共存、解码前视觉缓存及 ARMv8.0-A NEON 批量 readout，并修复 /props decision_temp 同步）。",
-  "en": "llama.cpp remains at b13683 (ggml v1.3.0, d1-2B support, cross-slot shared prefix, Metal & CUDA speedups); updates RKNN3 to v0.5.8 (native KV-free LiquidAI/d1-2B decision backend with all 6 primitives noul/choice/score/number/box/boxes, shared-internal + aliased I/O co-residency with Spark-X2.6-1.7B 64K, pre-decode vision cache, ARMv8.0-A NEON batched readout, and /props decision_temp sync fix)."
+  "zh": "llama.cpp 保持 b13683（ggml v1.3.0，含新版 d1-2B / 跨 slot 前缀共享 / Metal 与 CUDA 加速）；RKNN3 升级至 v0.5.9（d1-2B 去 Gather 多桶 [128/256/512] CPU gather + 16×16 W4A16 视觉塔、rknn3_mem_sync_range 部分桶同步、RK3572 LPDDR DMC boost、/dev/rknpu3 跨进程锁、通用视觉缓存与多线程缩放；RK1828 实测 1Q 62ms / 3Q 117ms / 热图 136ms，RK3572 原生单核 1Q 235ms / 3Q 502ms / 热图 521ms）。",
+  "en": "llama.cpp remains at b13683 (ggml v1.3.0, d1-2B support, cross-slot shared prefix, Metal & CUDA speedups); updates RKNN3 to v0.5.9 (d1-2B multi-bucket [128/256/512] no-gather CPU gather + 16×16 W4A16 vision, rknn3_mem_sync_range partial bucket sync, RK3572 LPDDR DMC boost, /dev/rknpu3 cross-process flock, generalized vision cache, and multi-threaded resize; verified 62ms 1Q / 117ms 3Q / 136ms warm vision on RK1828 and 235ms 1Q / 502ms 3Q / 521ms warm vision on RK3572 native 1-core)."
  },
  "min_platform": "0.0.1"
 }

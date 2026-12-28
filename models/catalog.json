@@ -1,5 +1,5 @@
 {
-    "catalog_version": 25,
+    "catalog_version": 26,
     "schema": "neomind-model-catalog/v1",
     "models": [
         {
@@ -330,7 +330,7 @@
             "default_ctx": 512,
             "max_ctx": 512,
             "default_thinking": false,
-            "min_ram_mb": 768,
+            "min_ram_mb": 1152,
             "temperature": 0.1,
             "top_p": 0.95,
             "top_k": 40,
@@ -445,8 +445,8 @@
         {
             "id": "d1-2b-rk1828",
             "name": "LiquidAI d1-2B (RK1828 NPU)",
-            "file_name": "d1-2B-text-s512-rk1828-w4a16.rknn",
-            "sha256": "be47b01c0aed2758fae6ad084b848d47a53d2c7fcf7e61a7a5a83b22d8745fd6",
+            "file_name": "d1-2B-text-mb512-rk1828-w4a16.rknn",
+            "sha256": "a7ee87339516c8b28069f4a0184412cbd2e989909c785332dd4243d4156604ca",
             "quant": "w4a16",
             "format": "rknn3",
             "role": "decision",
@@ -454,28 +454,28 @@
             "target_hardware": [
                 "rk1828"
             ],
-            "min_runtime": "v0.5.8",
+            "min_runtime": "v0.5.9",
             "hf_repo": "CamThink/d1-2B-RKNN3",
             "hf_file": "",
-            "size_bytes": 1608932342,
+            "size_bytes": 1533472662,
             "default_ctx": 512,
             "max_ctx": 512,
             "default_thinking": false,
             "min_ram_mb": 384,
-            "notes": "RK1828 8-core NPU · LiquidAI d1-2B System One decision companion (W4A16 text + W8A16 Vision, 6 primitives: noul/choice/score/number/box/boxes) · ~820ms text / ~845ms warm vision (~140ms/q at 6Q) · 1095MB DDR (coexists w/ Spark-1.7B 64K)",
+            "notes": "RK1828 8-core NPU · LiquidAI d1-2B System One decision companion (multi-bucket [128/256/512] W4A16 text + 16×16 W4A16 Vision, 6 primitives: noul/choice/score/number/box/boxes) · ~62ms 1Q / ~117ms 3Q text / ~136ms warm vision (~34ms/q at 4Q) · ~1025MB DDR (coexists w/ Spark-1.7B 64K)",
             "recommended": false,
             "files": [
                 {
-                    "file_name": "d1-2B-text-s512-rk1828-w4a16.rknn",
+                    "file_name": "d1-2B-text-mb512-rk1828-w4a16.rknn",
                     "role": "model",
-                    "sha256": "be47b01c0aed2758fae6ad084b848d47a53d2c7fcf7e61a7a5a83b22d8745fd6",
-                    "size_bytes": 4998168
+                    "sha256": "a7ee87339516c8b28069f4a0184412cbd2e989909c785332dd4243d4156604ca",
+                    "size_bytes": 13500336
                 },
                 {
-                    "file_name": "d1-2B-text-s512-rk1828-w4a16.weight",
+                    "file_name": "d1-2B-text-mb512-rk1828-w4a16.weight",
                     "role": "weight",
-                    "sha256": "7d5e9849e7d3bc7cbb9b84e52ef790a558fce941d067b8a35d673e0549efbea0",
-                    "size_bytes": 863552512
+                    "sha256": "7a25d0a3818928f300d90cc3f19a60079db33132b5ce1f4dd51ba35296db3cc6",
+                    "size_bytes": 863710208
                 },
                 {
                     "file_name": "tokenizer.json",
@@ -496,16 +496,16 @@
                     "size_bytes": 524624
                 },
                 {
-                    "file_name": "d1-2B-vision-24x24-rk1828-w8a16.rknn",
+                    "file_name": "d1-2B-vision-16x16-rk1828-w4a16.rknn",
                     "role": "vision",
-                    "sha256": "e101c54f9b33f7a2cd748e62d93aaf013104bf00d72bbe4b49ae2d9ebb4f5dde",
-                    "size_bytes": 4508976
+                    "sha256": "8bb08d2d39a72ed6be34e0893ba3e3114d2303fa07cafe81d071555ac6d5d6c3",
+                    "size_bytes": 3280184
                 },
                 {
-                    "file_name": "d1-2B-vision-24x24-rk1828-w8a16.weight",
+                    "file_name": "d1-2B-vision-16x16-rk1828-w4a16.weight",
                     "role": "vision_weight",
-                    "sha256": "9c5262d52d6073a30d1f6841fe8127851828320adbebbc6d6624a51693ac4255",
-                    "size_bytes": 193146880
+                    "sha256": "6784c1bfd37e073295827c2305d0f68ba6f5167aa8c72159bead1fbc5f2879e1",
+                    "size_bytes": 110256128
                 },
                 {
                     "file_name": "calibration.json",
@@ -518,8 +518,8 @@
         {
             "id": "d1-2b-rk3572",
             "name": "LiquidAI d1-2B (RK3572 NPU)",
-            "file_name": "d1-2B-text-s512-rk3572-w4a16.rknn",
-            "sha256": "e4ab770cd8591192c435a527a1b1fa8f896177e12c98a9418c7e5f58dbf15376",
+            "file_name": "d1-2B-text-mb512-rk3572-w4a16.rknn",
+            "sha256": "4dddcdf77ea64c6ecf829d95d8c4373cac91c6833a04bca5ec4c8459f547920d",
             "quant": "w4a16",
             "format": "rknn3",
             "role": "decision",
@@ -527,25 +527,25 @@
             "target_hardware": [
                 "rk3572"
             ],
-            "min_runtime": "v0.5.8",
+            "min_runtime": "v0.5.9",
             "hf_repo": "CamThink/d1-2B-RKNN3",
             "hf_file": "",
-            "size_bytes": 1600255542,
+            "size_bytes": 1503575806,
             "default_ctx": 512,
             "max_ctx": 512,
             "default_thinking": false,
             "min_ram_mb": 1536,
-            "notes": "RK3572 native 1-core NPU (no RK1828 required) · LiquidAI d1-2B System One decision companion (W4A16 text + W8A16 Vision, 6 primitives: noul/choice/score/number/box/boxes) · ~3.1s text / ~3.7s cold vision (box IoU 0.989) · ~1.3GB host RAM",
+            "notes": "RK3572 native 1-core NPU (no RK1828 required) · LiquidAI d1-2B System One decision companion (multi-bucket [128/256/512] W4A16 text + 16×16 W4A16 Vision, 6 primitives: noul/choice/score/number/box/boxes) · ~235ms 1Q / ~502ms 3Q text / ~614ms cold (~521ms warm) vision · ~1.2GB host RAM",
             "recommended": false,
             "files": [
                 {
-                    "file_name": "d1-2B-text-s512-rk3572-w4a16.rknn",
+                    "file_name": "d1-2B-text-mb512-rk3572-w4a16.rknn",
                     "role": "model",
-                    "sha256": "e4ab770cd8591192c435a527a1b1fa8f896177e12c98a9418c7e5f58dbf15376",
-                    "size_bytes": 923184
+                    "sha256": "4dddcdf77ea64c6ecf829d95d8c4373cac91c6833a04bca5ec4c8459f547920d",
+                    "size_bytes": 2141424
                 },
                 {
-                    "file_name": "d1-2B-text-s512-rk3572-w4a16.weight",
+                    "file_name": "d1-2B-text-mb512-rk3572-w4a16.weight",
                     "role": "weight",
                     "sha256": "da1a1715f0e93e1f3b94e60afa36cff94b4e131ec2fad564211a0016bf89b8e0",
                     "size_bytes": 848583680
@@ -569,16 +569,16 @@
                     "size_bytes": 524624
                 },
                 {
-                    "file_name": "d1-2B-vision-24x24-rk3572-w8a16.rknn",
+                    "file_name": "d1-2B-vision-16x16-rk3572-w4a16.rknn",
                     "role": "vision",
-                    "sha256": "51a0ff5856a1eb36e7afa86ac069386140a3be7dbe071f3f8282fa2dbc1c8a14",
-                    "size_bytes": 676184
+                    "sha256": "82d2d5c4f1a4c403d6d3745ecafd7a58708f39cfa836a75139ea7a818ad8d6ae",
+                    "size_bytes": 451424
                 },
                 {
-                    "file_name": "d1-2B-vision-24x24-rk3572-w8a16.weight",
+                    "file_name": "d1-2B-vision-16x16-rk3572-w4a16.weight",
                     "role": "vision_weight",
-                    "sha256": "61c4cded39d19715e877b84a6d9c3ec395ffb92a580f554dc62b182d06ab4362",
-                    "size_bytes": 207346688
+                    "sha256": "f65542303604e22af5315d98be1adc61d61e130bc604ba4a0ad093001294c8c4",
+                    "size_bytes": 109673472
                 },
                 {
                     "file_name": "calibration.json",
