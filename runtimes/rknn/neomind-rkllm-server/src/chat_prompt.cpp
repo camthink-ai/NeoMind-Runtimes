@@ -6,6 +6,8 @@
 #include <algorithm>
 #include <array>
 #include <cmath>
+#include <cstring>
+#include <thread>
 #include <vector>
 
 namespace neomind_rkllm {
@@ -659,36 +661,59 @@ void resize_rgb_bilinear(
     wx_tbl[static_cast<size_t>(dx)] = std::clamp(wx, 0, 2048);
   }
 
-  const size_t src_row_stride = static_cast<size_t>(sw) * 3u;
+  std::vector<int> y0_tbl(static_cast<size_t>(dh));
+  std::vector<int> y1_tbl(static_cast<size_t>(dh));
+  std::vector<int> wy_tbl(static_cast<size_t>(dh));
   for (int dy = 0; dy < dh; ++dy) {
     float fy = (static_cast<float>(dy) + 0.5f) * sy_scale - 0.5f;
     fy = std::clamp(fy, 0.0f, max_sy);
     int y0 = static_cast<int>(fy);
     int y1 = (y0 + 1 < sh) ? (y0 + 1) : (sh - 1);
     int wy = std::clamp(static_cast<int>((fy - static_cast<float>(y0)) * 2048.0f + 0.5f), 0, 2048);
-    int inv_wy = 2048 - wy;
+    y0_tbl[static_cast<size_t>(dy)] = y0;
+    y1_tbl[static_cast<size_t>(dy)] = y1;
+    wy_tbl[static_cast<size_t>(dy)] = wy;
+  }
 
-    const uint8_t* row0 = src + static_cast<size_t>(y0) * src_row_stride;
-    const uint8_t* row1 = src + static_cast<size_t>(y1) * src_row_stride;
-    uint8_t* out_row = dst + static_cast<size_t>(dy) * static_cast<size_t>(dw) * 3u;
+  const size_t src_row_stride = static_cast<size_t>(sw) * 3u;
+  auto render_rows = [&](int y_begin, int y_end) {
+    for (int dy = y_begin; dy < y_end; ++dy) {
+      const int y0 = y0_tbl[static_cast<size_t>(dy)];
+      const int y1 = y1_tbl[static_cast<size_t>(dy)];
+      const int wy = wy_tbl[static_cast<size_t>(dy)];
+      const int inv_wy = 2048 - wy;
 
-    for (int dx = 0; dx < dw; ++dx) {
-      const int x0_off = x0_tbl[static_cast<size_t>(dx)];
-      const int x1_off = x1_tbl[static_cast<size_t>(dx)];
-      const int wx = wx_tbl[static_cast<size_t>(dx)];
-      const int inv_wx = 2048 - wx;
-      const uint8_t* p00 = row0 + x0_off;
-      const uint8_t* p01 = row0 + x1_off;
-      const uint8_t* p10 = row1 + x0_off;
-      const uint8_t* p11 = row1 + x1_off;
-      uint8_t* out = out_row + static_cast<size_t>(dx) * 3u;
-      for (int c = 0; c < 3; ++c) {
-        const int top = static_cast<int>(p00[c]) * inv_wx + static_cast<int>(p01[c]) * wx;
-        const int bot = static_cast<int>(p10[c]) * inv_wx + static_cast<int>(p11[c]) * wx;
-        const int val = (top * inv_wy + bot * wy + (1 << 21)) >> 22;
-        out[c] = static_cast<uint8_t>(std::clamp(val, 0, 255));
+      const uint8_t* row0 = src + static_cast<size_t>(y0) * src_row_stride;
+      const uint8_t* row1 = src + static_cast<size_t>(y1) * src_row_stride;
+      uint8_t* out_row = dst + static_cast<size_t>(dy) * static_cast<size_t>(dw) * 3u;
+
+      for (int dx = 0; dx < dw; ++dx) {
+        const int x0_off = x0_tbl[static_cast<size_t>(dx)];
+        const int x1_off = x1_tbl[static_cast<size_t>(dx)];
+        const int wx = wx_tbl[static_cast<size_t>(dx)];
+        const int inv_wx = 2048 - wx;
+        const uint8_t* p00 = row0 + x0_off;
+        const uint8_t* p01 = row0 + x1_off;
+        const uint8_t* p10 = row1 + x0_off;
+        const uint8_t* p11 = row1 + x1_off;
+        uint8_t* out = out_row + static_cast<size_t>(dx) * 3u;
+        for (int c = 0; c < 3; ++c) {
+          const int top = static_cast<int>(p00[c]) * inv_wx + static_cast<int>(p01[c]) * wx;
+          const int bot = static_cast<int>(p10[c]) * inv_wx + static_cast<int>(p11[c]) * wx;
+          const int val = (top * inv_wy + bot * wy + (1 << 21)) >> 22;
+          out[c] = static_cast<uint8_t>(std::clamp(val, 0, 255));
+        }
       }
     }
+  };
+
+  if (static_cast<int64_t>(dw) * static_cast<int64_t>(dh) >= 65536 && dh >= 64) {
+    const int mid = dh / 2;
+    std::thread worker(render_rows, 0, mid);
+    render_rows(mid, dh);
+    worker.join();
+  } else {
+    render_rows(0, dh);
   }
 }
 

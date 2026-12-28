@@ -18,12 +18,15 @@
 #include "Tokenizer.h"
 #include "config.h"
 #include "d1_decision.h"
+#include "dmc_boost.h"
 #include "float16.h"
 #include "kv_planner.h"
+#include "npu_lock.h"
 #include "reasoning_cache.h"
 #include "rknn3_api.h"
 #include "sampler.h"
 #include "stream_parser.h"
+#include "vision_cache.h"
 
 namespace neomind_rkllm {
 
@@ -93,6 +96,8 @@ struct PreparedImage {
   int orig_w = 0;
   int orig_h = 0;
   std::vector<uint8_t> rgb;
+  ImageCacheKey cache_key{};
+  std::vector<uint16_t> cached_embeds;
 };
 
 struct PreparedRequest {
@@ -138,9 +143,17 @@ class RknnEngine {
   int embed_dim() const { return embedding_dim_; }
   const std::string& model_path() const { return cfg_.model_path; }
   bool has_vision() const { return has_vision_; }
+  uint64_t vision_cache_hits() const { return vision_cache_.hits(); }
+  size_t vision_cache_entries() const { return vision_cache_.size(); }
+  bool dmc_boost_enabled() const { return dmc_booster_.enabled(); }
+  int dmc_boost_target_mhz() const { return dmc_booster_.target_mhz(); }
+  uint64_t dmc_boost_activations() const { return dmc_booster_.activations(); }
   bool has_audio() const { return false; }
   bool is_decision_mode() const { return cfg_.mode == "decision"; }
   bool is_d1_decision() const { return d1_decision_mode_; }
+  std::vector<int> d1_buckets() const;
+  int d1_vision_size() const { return d1_vis_size_; }
+  int d1_image_tokens() const { return d1_image_tokens_; }
   float decision_temp() const { return cfg_.decision_temp; }
   bool has_think_tags() const { return has_think_tags_; }
   bool uses_chatml() const { return uses_chatml_; }
@@ -306,6 +319,22 @@ class RknnEngine {
   std::vector<std::string> d1_special_tokens_;
   mutable std::unordered_map<std::string, std::vector<int32_t>> d1_short_tok_cache_;
   D1Calibration d1_cal_;
+  struct D1TextBucket {
+    int32_t shape_id = -1;
+    int seq_len = 0;
+    std::vector<rknn3_tensor_attr> in_attrs;
+    std::vector<rknn3_tensor_attr> out_attrs;
+  };
+  std::vector<D1TextBucket> d1_text_buckets_;
+  int32_t d1_active_shape_id_ = -1;
+  bool d1_text_is_dynamic_ = false;
+  uint32_t d1_text_num_inputs_ = 8;
+  bool d1_text_has_slot_gather_ = true;
+  bool d1_rope_prefix_compatible_ = true;
+  int d1_max_bucket_len_ = kD1BucketLen;
+  int d1_vis_size_ = kD1VisionSize;
+  int d1_vis_patches_ = kD1VisionPatches;
+  int d1_image_tokens_ = kD1ImageTokens;
   std::vector<rknn3_tensor_attr> d1_text_in_attrs_;
   std::vector<rknn3_tensor_attr> d1_text_out_attrs_;
   std::vector<rknn3_tensor> d1_text_ins_;
@@ -315,14 +344,9 @@ class RknnEngine {
   std::vector<rknn3_tensor> d1_vis_ins_;
   std::vector<rknn3_tensor> d1_vis_outs_;
   std::vector<std::vector<uint8_t>> d1_rope_bufs_;
-  struct D1VisionCacheEntry {
-    uint64_t hash = 0;
-    size_t url_len = 0;
-    std::vector<uint16_t> embeds;  // 144 * 2048 FP16
-  };
-  std::mutex d1_vis_cache_mu_;
-  std::deque<D1VisionCacheEntry> d1_vision_cache_;
-  uint64_t d1_vision_cache_hits_ = 0;
+  mutable VisionEmbedCache vision_cache_;
+  int native_npu_lock_fd_ = -1;
+  DmcBooster dmc_booster_;
   ActiveReasoningCache reasoning_cache_;
   mutable std::mutex reasoning_mu_;
 

@@ -41,6 +41,10 @@ void print_usage(const char* prog) {
                "  --decision-temp <f>       Default calibration temperature in decision mode (default: 2.7478)\n"
                "  --decision-incremental on|off  Reuse session + incremental KV across fields (default: on)\n"
                "  --keep-vision on|off      Keep vision model resident in decision mode (default: off)\n"
+               "  --vision-cache-mb <n>     LRU vision embedding cache budget in MiB (default: 16; 0=off)\n"
+               "  --npu-lock on|off         Cross-process flock for native /dev/rknpu3 (default: on)\n"
+               "  --dmc-boost <mode>        Native /dev/rknpu3 LPDDR boost: auto|balanced|off|MHz (default: auto)\n"
+               "  --dmc-boost-hold-ms <ms>  Idle hold before restoring DMC min_freq (default: 3000; 0=immediate)\n"
                "  --core-mask <hex>         NPU core mask (default: 0xff, or 0x1 on native)\n"
                "  --vision, --mmproj <file> Optional RKNN3 vision encoder model\n"
                "  --vision-weight <file>    Optional RKNN3 vision encoder weight file\n"
@@ -201,6 +205,7 @@ int main(int argc, char** argv) {
   std::signal(SIGPIPE, SIG_IGN);
 
   neomind_rkllm::ServerConfig cfg;
+  bool npu_lock_explicit = false;
   for (int i = 1; i < argc; ++i) {
     std::string arg = argv[i];
     auto need_val = [&](const char* flag) -> const char* {
@@ -288,6 +293,18 @@ int main(int argc, char** argv) {
     } else if (arg == "--keep-vision") {
       std::string v = need_val(arg.c_str());
       cfg.keep_vision = (v == "on" || v == "1" || v == "true");
+    } else if (arg == "--vision-cache-mb") {
+      cfg.vision_cache_mb = std::max(0, std::atoi(need_val(arg.c_str())));
+    } else if (arg == "--npu-lock") {
+      std::string v = need_val(arg.c_str());
+      cfg.npu_lock = !(v == "off" || v == "0" || v == "false");
+      npu_lock_explicit = true;
+    } else if (arg == "--dmc-boost") {
+      cfg.dmc_boost = need_val(arg.c_str());
+      cfg.dmc_boost_explicit = true;
+    } else if (arg == "--dmc-boost-hold-ms") {
+      cfg.dmc_boost_hold_ms = std::max(0, std::atoi(need_val(arg.c_str())));
+      cfg.dmc_boost_hold_explicit = true;
     } else if (arg == "--core-mask") {
       cfg.core_mask = static_cast<uint32_t>(std::strtoul(need_val(arg.c_str()), nullptr, 0));
       cfg.core_mask_explicit = true;
@@ -372,6 +389,25 @@ int main(int argc, char** argv) {
       cfg.tokenizer_path.empty() || cfg.embed_path.empty()) {
     print_usage(argv[0]);
     return 2;
+  }
+
+  if (!npu_lock_explicit) {
+    if (const char* env_lock = std::getenv("NEOMIND_RKNPU3_LOCK")) {
+      std::string v(env_lock);
+      if (v == "0" || v == "off" || v == "false") {
+        cfg.npu_lock = false;
+      }
+    }
+  }
+  if (!cfg.dmc_boost_explicit) {
+    if (const char* env_boost = std::getenv("NEOMIND_DMC_BOOST")) {
+      if (env_boost[0] != '\0') cfg.dmc_boost = env_boost;
+    }
+  }
+  if (!cfg.dmc_boost_hold_explicit) {
+    if (const char* env_hold = std::getenv("NEOMIND_DMC_BOOST_HOLD_MS")) {
+      if (env_hold[0] != '\0') cfg.dmc_boost_hold_ms = std::max(0, std::atoi(env_hold));
+    }
   }
 
   apply_cpu_affinity(cfg.cpu_affinity);

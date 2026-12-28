@@ -1062,16 +1062,26 @@ std::string d1_state_block(const nlohmann::ordered_json& state) {
   return state.dump(2) + "\n\n";
 }
 
+int d1_select_bucket(const std::vector<int>& sorted_buckets, int seq_len) {
+  if (seq_len <= 0 || sorted_buckets.empty()) return -1;
+  for (int b : sorted_buckets) {
+    if (b >= seq_len) return b;
+  }
+  return -1;
+}
+
 std::string d1_prefix_text(
     const D1TokenizerView& tok,
     const nlohmann::ordered_json& state,
-    size_t n_images) {
+    size_t n_images,
+    int image_tokens) {
+  if (image_tokens <= 0) image_tokens = kD1ImageTokens;
   std::string media;
   if (n_images > 0) {
-    media.reserve(n_images * (kD1ImageTokens * 9 + 40));
+    media.reserve(n_images * (static_cast<size_t>(image_tokens) * 9u + 40u));
     for (size_t i = 0; i < n_images; ++i) {
       media += kD1VisionStart;
-      for (int j = 0; j < kD1ImageTokens; ++j) media += kD1ImageTok;
+      for (int j = 0; j < image_tokens; ++j) media += kD1ImageTok;
       media += kD1VisionEnd;
     }
   }
@@ -1361,13 +1371,17 @@ bool pack_d1_passes(
     const D1TokenizerView& tok,
     const ParsedD1Request& req,
     std::vector<D1Pass>& out_passes,
-    std::string& err) {
+    std::string& err,
+    int max_bucket_len,
+    int image_tokens) {
   out_passes.clear();
   if (req.questions.empty()) {
     err = "questions must not be empty";
     return false;
   }
-  const std::string prefix = d1_prefix_text(tok, req.state, req.image_data_urls.size());
+  if (max_bucket_len <= 0) max_bucket_len = kD1BucketLen;
+  if (image_tokens <= 0) image_tokens = kD1ImageTokens;
+  const std::string prefix = d1_prefix_text(tok, req.state, req.image_data_urls.size(), image_tokens);
   const std::string header = req.state.is_null() ? "" : "QUESTION:\n";
 
   struct BuiltQ {
@@ -1398,9 +1412,10 @@ bool pack_d1_passes(
       err = "invalid prefix/suffix tokenization for question '" + req.questions[q_idx].key + "'";
       return false;
     }
-    if (static_cast<int>(first_ids.size()) > kD1BucketLen) {
+    if (static_cast<int>(first_ids.size()) > max_bucket_len) {
       err = "question '" + req.questions[q_idx].key + "' + state (" +
-            std::to_string(first_ids.size()) + " tokens) exceeds RKNN3 S=512 limit";
+            std::to_string(first_ids.size()) + " tokens) exceeds RKNN3 S=" +
+            std::to_string(max_bucket_len) + " limit";
       return false;
     }
     if (static_cast<int>(first.slots.size()) > kD1MaxSlots) {
@@ -1420,10 +1435,10 @@ bool pack_d1_passes(
     pass.total_questions = 1;
     ++q_idx;
 
-    // Pack subsequent questions as long as they fit in S=512, MAX_SLOTS=32, and set_size.
+    // Pack subsequent questions as long as they fit in max_bucket_len, MAX_SLOTS=32, and set_size.
     while (q_idx < built.size() && static_cast<int>(pass.total_questions) < max_per_pass) {
       const auto& next = built[q_idx];
-      if (static_cast<int>(pass.token_ids.size() + next.header_suffix_ids.size()) > kD1BucketLen) break;
+      if (static_cast<int>(pass.token_ids.size() + next.header_suffix_ids.size()) > max_bucket_len) break;
       if (static_cast<int>(pass.slots.size() + next.slots.size()) > kD1MaxSlots) break;
       int32_t qnum = static_cast<int32_t>(pass.total_questions + 1);
       pass.token_ids.insert(pass.token_ids.end(),
@@ -1536,44 +1551,44 @@ bool finalize_slot_softmax(
 void build_d1_masks(
     const D1Pass& pass,
     uint16_t* full_mask_fp16,
-    uint16_t* sliding_mask_fp16) {
+    uint16_t* sliding_mask_fp16,
+    int bucket_len) {
+  if (bucket_len <= 0) bucket_len = kD1BucketLen;
   const uint16_t zero_h = d1_fp16_from_f32(0.0f);
   const uint16_t neg_h = d1_fp16_from_f32(kD1MaskNeg);
-  const int n = static_cast<int>(pass.token_ids.size());
-  const int slen = pass.state_len;
-  uint16_t neg_row[kD1BucketLen];
-  uint16_t zero_row[kD1BucketLen];
-  std::fill_n(neg_row, kD1BucketLen, neg_h);
-  std::fill_n(zero_row, kD1BucketLen, zero_h);
-  constexpr size_t kRowBytes = static_cast<size_t>(kD1BucketLen) * sizeof(uint16_t);
+  const int n = std::min(static_cast<int>(pass.token_ids.size()), bucket_len);
+  const int slen = std::min(pass.state_len, n);
+  std::vector<uint16_t> neg_row(static_cast<size_t>(bucket_len), neg_h);
+  std::vector<uint16_t> zero_row(static_cast<size_t>(bucket_len), zero_h);
+  const size_t row_bytes = static_cast<size_t>(bucket_len) * sizeof(uint16_t);
 
-  for (int qi = 0; qi < kD1BucketLen; ++qi) {
-    uint16_t* frow = full_mask_fp16 + static_cast<size_t>(qi) * kD1BucketLen;
-    uint16_t* srow = sliding_mask_fp16 + static_cast<size_t>(qi) * kD1BucketLen;
+  for (int qi = 0; qi < bucket_len; ++qi) {
+    uint16_t* frow = full_mask_fp16 + static_cast<size_t>(qi) * static_cast<size_t>(bucket_len);
+    uint16_t* srow = sliding_mask_fp16 + static_cast<size_t>(qi) * static_cast<size_t>(bucket_len);
     if (qi >= n) {
-      std::memcpy(frow, neg_row, kRowBytes);
+      std::memcpy(frow, neg_row.data(), row_bytes);
       frow[qi] = zero_h;
-      std::memcpy(srow, frow, kRowBytes);
+      std::memcpy(srow, frow, row_bytes);
       continue;
     }
     // Sliding mask: ki in [max(0, qi - kD1SlidingWindow + 1), qi]
-    std::memcpy(srow, neg_row, kRowBytes);
+    std::memcpy(srow, neg_row.data(), row_bytes);
     const int sld_start = std::max(0, qi - kD1SlidingWindow + 1);
-    std::memcpy(srow + sld_start, zero_row,
+    std::memcpy(srow + sld_start, zero_row.data(),
                 static_cast<size_t>(qi - sld_start + 1) * sizeof(uint16_t));
 
     // Full mask: state sees all [0, n); question sees [0, slen) + same question_id in [slen, n).
     if (qi < slen) {
-      if (n > 0) std::memcpy(frow, zero_row, static_cast<size_t>(n) * sizeof(uint16_t));
+      if (n > 0) std::memcpy(frow, zero_row.data(), static_cast<size_t>(n) * sizeof(uint16_t));
     } else {
-      if (slen > 0) std::memcpy(frow, zero_row, static_cast<size_t>(slen) * sizeof(uint16_t));
+      if (slen > 0) std::memcpy(frow, zero_row.data(), static_cast<size_t>(slen) * sizeof(uint16_t));
       const int32_t qid_q = pass.question_ids[static_cast<size_t>(qi)];
       for (int ki = slen; ki < n; ++ki) {
         frow[ki] = (qid_q == pass.question_ids[static_cast<size_t>(ki)]) ? zero_h : neg_h;
       }
     }
-    if (n < kD1BucketLen) {
-      std::memcpy(frow + n, neg_row, static_cast<size_t>(kD1BucketLen - n) * sizeof(uint16_t));
+    if (n < bucket_len) {
+      std::memcpy(frow + n, neg_row.data(), static_cast<size_t>(bucket_len - n) * sizeof(uint16_t));
     }
   }
 }
@@ -1610,6 +1625,37 @@ bool compute_d1_slot_probs(
     dot_vals[u] = acc;
   }
   return finalize_slot_softmax(dot_vals, slot, temperature, out_probs, err);
+}
+
+bool d1_gather_slot_hidden_fp16(
+    const uint16_t* full_hidden_fp16,
+    int seq_len,
+    size_t row_stride,
+    size_t hidden_dim,
+    const std::vector<int32_t>& slot_positions,
+    std::vector<uint16_t>& out_slot_hidden_fp16,
+    std::string& err) {
+  out_slot_hidden_fp16.clear();
+  if (!full_hidden_fp16 || seq_len <= 0 || hidden_dim == 0 || row_stride < hidden_dim) {
+    err = "invalid inputs to d1_gather_slot_hidden_fp16";
+    return false;
+  }
+  const size_t n_slots = slot_positions.size();
+  out_slot_hidden_fp16.resize(n_slots * hidden_dim);
+  const size_t copy_bytes = hidden_dim * sizeof(uint16_t);
+  for (size_t i = 0; i < n_slots; ++i) {
+    const int32_t pos = slot_positions[i];
+    if (pos < 0 || pos >= seq_len) {
+      out_slot_hidden_fp16.clear();
+      err = "slot position out of bounds for cpu gather: " + std::to_string(pos) +
+            " (seq_len=" + std::to_string(seq_len) + ")";
+      return false;
+    }
+    const uint16_t* src = full_hidden_fp16 + static_cast<size_t>(pos) * row_stride;
+    uint16_t* dst = out_slot_hidden_fp16.data() + i * hidden_dim;
+    std::memcpy(dst, src, copy_bytes);
+  }
+  return true;
 }
 
 bool compute_d1_batch_slot_probs(
@@ -1960,22 +2006,27 @@ bool build_d1_answer(
   return false;
 }
 
-bool d1_preprocess_image_384_fp16(
+bool d1_preprocess_image_fp16(
     const uint8_t* rgb,
     int src_w,
     int src_h,
+    int target_size,
     uint16_t* out_fp16) {
-  if (!rgb || src_w <= 0 || src_h <= 0 || !out_fp16) return false;
-  constexpr int D = kD1VisionSize;  // 384
+  if (!rgb || src_w <= 0 || src_h <= 0 || !out_fp16 ||
+      target_size <= 0 || (target_size % 32) != 0) {
+    return false;
+  }
+  const int D = target_size;
+  const size_t d_sz = static_cast<size_t>(D);
   // Separable bicubic resize: horizontal (src_h x D x 3) -> vertical (D x D x 3).
   auto cx = build_bicubic_coeffs(src_w, D);
   auto cy = build_bicubic_coeffs(src_h, D);
-  std::vector<float> tmp(static_cast<size_t>(src_h) * D * 3u);
+  std::vector<float> tmp(static_cast<size_t>(src_h) * d_sz * 3u);
 
   auto horiz_worker = [&](int y0, int y1) {
     for (int y = y0; y < y1; ++y) {
       const uint8_t* srow = rgb + static_cast<size_t>(y) * static_cast<size_t>(src_w) * 3u;
-      float* drow = tmp.data() + static_cast<size_t>(y) * D * 3u;
+      float* drow = tmp.data() + static_cast<size_t>(y) * d_sz * 3u;
       for (int x = 0; x < D; ++x) {
         const auto& c = cx[static_cast<size_t>(x)];
         float r = 0.0f, g = 0.0f, b = 0.0f;
@@ -2002,50 +2053,53 @@ bool d1_preprocess_image_384_fp16(
     horiz_worker(0, src_h);
   }
 
-  // Vertical pass with contiguous row FMA + normalize to [-1, 1] into CHW [3, 384, 384].
-  constexpr int kRowFloats = D * 3;
-  std::vector<float> chw(3u * D * D);
-  float row_rgb[kRowFloats];
+  // Vertical pass with contiguous row FMA + normalize to [-1, 1] into CHW [3, D, D].
+  const int row_floats = D * 3;
+  std::vector<float> chw(3u * d_sz * d_sz);
+  std::vector<float> row_rgb(static_cast<size_t>(row_floats));
   for (int y = 0; y < D; ++y) {
-    std::memset(row_rgb, 0, sizeof(row_rgb));
+    std::fill(row_rgb.begin(), row_rgb.end(), 0.0f);
     const auto& c = cy[static_cast<size_t>(y)];
     const size_t nw = c.weights.size();
     for (size_t k = 0; k < nw; ++k) {
       const float w = c.weights[k];
-      const float* srow = tmp.data() + (static_cast<size_t>(c.start) + k) * kRowFloats;
+      const float* srow = tmp.data() + (static_cast<size_t>(c.start) + k) * static_cast<size_t>(row_floats);
       int i = 0;
 #if defined(__aarch64__)
       const float32x4_t wv = vdupq_n_f32(w);
-      for (; i + 8 <= kRowFloats; i += 8) {
-        vst1q_f32(row_rgb + i, vfmaq_f32(vld1q_f32(row_rgb + i), vld1q_f32(srow + i), wv));
-        vst1q_f32(row_rgb + i + 4, vfmaq_f32(vld1q_f32(row_rgb + i + 4), vld1q_f32(srow + i + 4), wv));
+      for (; i + 8 <= row_floats; i += 8) {
+        vst1q_f32(row_rgb.data() + i,
+                  vfmaq_f32(vld1q_f32(row_rgb.data() + i), vld1q_f32(srow + i), wv));
+        vst1q_f32(row_rgb.data() + i + 4,
+                  vfmaq_f32(vld1q_f32(row_rgb.data() + i + 4), vld1q_f32(srow + i + 4), wv));
       }
 #endif
-      for (; i < kRowFloats; ++i) row_rgb[i] += w * srow[i];
+      for (; i < row_floats; ++i) row_rgb[static_cast<size_t>(i)] += w * srow[i];
     }
-    float* c0 = chw.data() + static_cast<size_t>(y) * D;
-    float* c1 = c0 + D * D;
-    float* c2 = c1 + D * D;
+    float* c0 = chw.data() + static_cast<size_t>(y) * d_sz;
+    float* c1 = c0 + d_sz * d_sz;
+    float* c2 = c1 + d_sz * d_sz;
     for (int x = 0; x < D; ++x) {
-      float r = std::max(0.0f, std::min(255.0f, row_rgb[x * 3 + 0])) * (1.0f / 127.5f) - 1.0f;
-      float g = std::max(0.0f, std::min(255.0f, row_rgb[x * 3 + 1])) * (1.0f / 127.5f) - 1.0f;
-      float b = std::max(0.0f, std::min(255.0f, row_rgb[x * 3 + 2])) * (1.0f / 127.5f) - 1.0f;
+      float r = std::max(0.0f, std::min(255.0f, row_rgb[static_cast<size_t>(x * 3 + 0)])) * (1.0f / 127.5f) - 1.0f;
+      float g = std::max(0.0f, std::min(255.0f, row_rgb[static_cast<size_t>(x * 3 + 1)])) * (1.0f / 127.5f) - 1.0f;
+      float b = std::max(0.0f, std::min(255.0f, row_rgb[static_cast<size_t>(x * 3 + 2)])) * (1.0f / 127.5f) - 1.0f;
       c0[x] = r;
       c1[x] = g;
       c2[x] = b;
     }
   }
 
-  // Patchify: [C=3, gh/M=12, M=2, p=16, gw/M=12, M=2, p=16]
+  // Patchify: [C=3, gh/M, M=2, p=16, gw/M, M=2, p=16]
   //   -> permute [gh/M, gw/M, M, M, C, p, p]
-  //   -> temporal expand (T=2 duplicating each patch row) -> [576, 1536] FP16.
+  //   -> temporal expand (T=2 duplicating each patch row) -> [(D/16)^2, 1536] FP16.
   constexpr int P = 16;
   constexpr int M = 2;
-  constexpr int GH_M = D / (P * M);  // 12
-  constexpr int GW_M = D / (P * M);  // 12
+  const int gh_m = D / (P * M);
+  const int gw_m = D / (P * M);
+  const size_t expected_patches = static_cast<size_t>((D / P) * (D / P));
   size_t patch_idx = 0;
-  for (int bm_y = 0; bm_y < GH_M; ++bm_y) {
-    for (int bm_x = 0; bm_x < GW_M; ++bm_x) {
+  for (int bm_y = 0; bm_y < gh_m; ++bm_y) {
+    for (int bm_x = 0; bm_x < gw_m; ++bm_x) {
       for (int my = 0; my < M; ++my) {
         for (int mx = 0; mx < M; ++mx) {
           uint16_t* dst = out_fp16 + patch_idx * kD1VisionPatchDim;
@@ -2053,12 +2107,12 @@ bool d1_preprocess_image_384_fp16(
           const int y0 = (bm_y * M + my) * P;
           const int x0 = (bm_x * M + mx) * P;
           for (int ch = 0; ch < 3; ++ch) {
-            const float* plane = chw.data() + static_cast<size_t>(ch) * D * D;
+            const float* plane = chw.data() + static_cast<size_t>(ch) * d_sz * d_sz;
             // unsqueeze(6) inserts temporal_patch_size=2 between channel and patch_h:
             // [C, T=2, p_h=16, p_w=16]
             uint16_t* t0_dst = dst + off;
             for (int py = 0; py < P; ++py) {
-              const float* row = plane + static_cast<size_t>(y0 + py) * D + x0;
+              const float* row = plane + static_cast<size_t>(y0 + py) * d_sz + x0;
 #if defined(__aarch64__)
               for (int px = 0; px < P; px += 4) {
                 float16x4_t hv = vcvt_f16_f32(vld1q_f32(row + px));
@@ -2080,7 +2134,15 @@ bool d1_preprocess_image_384_fp16(
       }
     }
   }
-  return patch_idx == static_cast<size_t>(kD1VisionPatches);
+  return patch_idx == expected_patches;
+}
+
+bool d1_preprocess_image_384_fp16(
+    const uint8_t* rgb,
+    int src_w,
+    int src_h,
+    uint16_t* out_fp16) {
+  return d1_preprocess_image_fp16(rgb, src_w, src_h, kD1VisionSize, out_fp16);
 }
 
 }  // namespace neomind_rkllm

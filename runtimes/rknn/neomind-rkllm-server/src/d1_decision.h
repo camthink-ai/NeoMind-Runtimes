@@ -122,11 +122,15 @@ std::string d1_plain(const D1TokenizerView& tok, const std::string& text);
 // json_only state rendering matching prompt.py::state_block.
 std::string d1_state_block(const nlohmann::ordered_json& state);
 
+// Select smallest bucket >= seq_len from a sorted ascending list, or -1 if none fits.
+int d1_select_bucket(const std::vector<int>& sorted_buckets, int seq_len);
+
 // Build shared prefix markup for a request (with `<|vision_start|><|image|>...<|vision_end|>`).
 std::string d1_prefix_text(
     const D1TokenizerView& tok,
     const nlohmann::ordered_json& state,
-    size_t n_images);
+    size_t n_images,
+    int image_tokens = kD1ImageTokens);
 
 std::vector<std::string> d1_option_codes(const std::vector<std::string>& labels, int scheme = 2);
 
@@ -165,13 +169,16 @@ bool pack_d1_passes(
     const D1TokenizerView& tok,
     const ParsedD1Request& req,
     std::vector<D1Pass>& out_passes,
-    std::string& err);
+    std::string& err,
+    int max_bucket_len = kD1BucketLen,
+    int image_tokens = kD1ImageTokens);
 
-// Build [512, 512] FP16 full_attn_mask and sliding_attn_mask (row-major).
+// Build [bucket_len, bucket_len] FP16 full_attn_mask and sliding_attn_mask (row-major).
 void build_d1_masks(
     const D1Pass& pass,
     uint16_t* full_mask_fp16,
-    uint16_t* sliding_mask_fp16);
+    uint16_t* sliding_mask_fp16,
+    int bucket_len = kD1BucketLen);
 
 // Sparse dot-product readout over ONLY slot.unique_tokens (mathematically identical
 // to full-vocabulary log-softmax followed by restricted softmax).
@@ -183,6 +190,17 @@ bool compute_d1_slot_probs(
     const D1SlotSpec& slot,
     float temperature,
     std::vector<double>& out_probs,
+    std::string& err);
+
+// Gather selected sequence positions [slot_positions.size(), hidden_dim] FP16
+// from a full sequence hidden_states [seq_len, row_stride] FP16 output buffer.
+bool d1_gather_slot_hidden_fp16(
+    const uint16_t* full_hidden_fp16,
+    int seq_len,
+    size_t row_stride,
+    size_t hidden_dim,
+    const std::vector<int32_t>& slot_positions,
+    std::vector<uint16_t>& out_slot_hidden_fp16,
     std::string& err);
 
 // Batched sparse readout over all slots in a pass: groups slots sharing the exact
@@ -206,6 +224,16 @@ bool build_d1_answer(
     float abstain_below,
     nlohmann::ordered_json& out_answer,
     std::string& err);
+
+// Preprocess RGB image (w x h x 3 uint8) -> target_size x target_size bicubic ->
+// [-1, 1] -> patchify [(target_size/16)^2, 1536] FP16. target_size must be a positive
+// multiple of 32 (e.g. 256 for 16x16 patches / 64 tokens, 384 for 24x24 / 144 tokens).
+bool d1_preprocess_image_fp16(
+    const uint8_t* rgb,
+    int src_w,
+    int src_h,
+    int target_size,
+    uint16_t* out_fp16);
 
 // Preprocess RGB image (w x h x 3 uint8) -> 384x384 bicubic -> [-1, 1] ->
 // patchify [576, 1536] FP16 (884,736 uint16_t = 1,769,472 bytes).

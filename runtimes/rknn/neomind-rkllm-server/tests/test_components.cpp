@@ -1,10 +1,15 @@
 // Copyright (c) 2026 CamThink. All rights reserved.
 // Licensed under the CamThink NeoMind RKNN3 Runtime License (see LICENSE).
 // Commercial use on non-CamThink hardware requires written authorization from CamThink.
+#include <algorithm>
+#include <atomic>
+#include <chrono>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <nlohmann/json.hpp>
 #include <string>
+#include <thread>
 #include <vector>
 
 #define TEST_ASSERT(cond)                                                              \
@@ -15,12 +20,15 @@
     }                                                                                  \
   } while (0)
 
+#include "dmc_boost.h"
 #include "kv_planner.h"
+#include "npu_lock.h"
 #include "reasoning_cache.h"
 #include "rep_guard.h"
 #include "sampler.h"
 #include "chat_prompt.h"
 #include "stream_parser.h"
+#include "vision_cache.h"
 
 using namespace neomind_rkllm;
 
@@ -727,6 +735,334 @@ static void test_plan_prefill_chunks() {
   TEST_ASSERT(final_slice_keep_history(0, true, false) == 1);
 }
 
+static void test_vision_cache() {
+  const std::string a = "data:image/jpeg;base64,/9j/4AAQSkZJRgABAQEASABIAAD/";
+  std::string b = a;
+  b[b.size() - 1] = 'A';  // 1-byte flip
+  const std::string c = a + "x";  // length change
+
+  const ImageCacheKey ka = hash_image_key(a.data(), a.size());
+  const ImageCacheKey ka2 = hash_image_key(a.data(), a.size());
+  const ImageCacheKey kb = hash_image_key(b.data(), b.size());
+  const ImageCacheKey kc = hash_image_key(c.data(), c.size());
+  TEST_ASSERT(!ka.empty());
+  TEST_ASSERT(ka == ka2);
+  TEST_ASSERT(!(ka == kb));
+  TEST_ASSERT(!(ka == kc));
+  TEST_ASSERT(hash_image_key(nullptr, 0).empty());
+
+  VisionEmbedCache cache;
+  // Disabled when max_bytes == 0.
+  cache.configure(0, 4);
+  std::vector<uint16_t> e1(4, 11), e2(4, 22), e3(4, 33), e4(4, 44), big(16, 99), out;
+  cache.put(ka, e1);
+  TEST_ASSERT(!cache.get(ka, out));
+  TEST_ASSERT(cache.size() == 0);
+  TEST_ASSERT(cache.hits() == 0);
+
+  // Byte budget holds 2 entries of 8 bytes each (16 bytes total), entry cap 3.
+  cache.configure(16, 3);
+  cache.put(ka, e1);
+  cache.put(kb, e2);
+  TEST_ASSERT(cache.size() == 2);
+  TEST_ASSERT(cache.total_bytes() == 16);
+
+  // Oversized single entry is ignored without evicting existing entries.
+  cache.put(kc, big);
+  TEST_ASSERT(cache.size() == 2);
+  TEST_ASSERT(cache.total_bytes() == 16);
+
+  // Access ka to promote it to MRU; inserting kc should evict kb (LRU).
+  TEST_ASSERT(cache.get(ka, out) && out == e1);
+  TEST_ASSERT(cache.hits() == 1);
+  cache.put(kc, e3);
+  TEST_ASSERT(cache.size() == 2);
+  TEST_ASSERT(cache.get(ka, out) && out == e1);
+  TEST_ASSERT(cache.hits() == 2);
+  TEST_ASSERT(!cache.get(kb, out));
+  TEST_ASSERT(cache.get(kc, out) && out == e3);
+  TEST_ASSERT(cache.hits() == 3);
+
+  // Entry-cap eviction with generous byte budget.
+  cache.configure(1024, 2);
+  const std::string d = a + "yy";
+  const ImageCacheKey kd = hash_image_key(d.data(), d.size());
+  cache.put(kd, e4);
+  TEST_ASSERT(cache.size() == 2);
+  TEST_ASSERT(!cache.get(ka, out));
+  TEST_ASSERT(cache.get(kc, out) && out == e3);
+  TEST_ASSERT(cache.get(kd, out) && out == e4);
+  cache.clear();
+  TEST_ASSERT(cache.size() == 0);
+  TEST_ASSERT(cache.total_bytes() == 0);
+}
+
+static void reference_resize_rgb_bilinear(
+    const uint8_t* src, int sw, int sh, uint8_t* dst, int dw, int dh) {
+  if (sw == dw && sh == dh) {
+    std::memcpy(dst, src, static_cast<size_t>(dw) * static_cast<size_t>(dh) * 3u);
+    return;
+  }
+  const float sx_scale = static_cast<float>(sw) / static_cast<float>(dw);
+  const float sy_scale = static_cast<float>(sh) / static_cast<float>(dh);
+  const float max_sx = static_cast<float>(sw - 1);
+  const float max_sy = static_cast<float>(sh - 1);
+  const size_t src_row_stride = static_cast<size_t>(sw) * 3u;
+  for (int dy = 0; dy < dh; ++dy) {
+    float fy = std::clamp((static_cast<float>(dy) + 0.5f) * sy_scale - 0.5f, 0.0f, max_sy);
+    int y0 = static_cast<int>(fy);
+    int y1 = (y0 + 1 < sh) ? (y0 + 1) : (sh - 1);
+    int wy = std::clamp(static_cast<int>((fy - static_cast<float>(y0)) * 2048.0f + 0.5f), 0, 2048);
+    int inv_wy = 2048 - wy;
+    const uint8_t* row0 = src + static_cast<size_t>(y0) * src_row_stride;
+    const uint8_t* row1 = src + static_cast<size_t>(y1) * src_row_stride;
+    uint8_t* out_row = dst + static_cast<size_t>(dy) * static_cast<size_t>(dw) * 3u;
+    for (int dx = 0; dx < dw; ++dx) {
+      float fx = std::clamp((static_cast<float>(dx) + 0.5f) * sx_scale - 0.5f, 0.0f, max_sx);
+      int x0 = static_cast<int>(fx);
+      int x1 = (x0 + 1 < sw) ? (x0 + 1) : (sw - 1);
+      int wx = std::clamp(static_cast<int>((fx - static_cast<float>(x0)) * 2048.0f + 0.5f), 0, 2048);
+      int inv_wx = 2048 - wx;
+      const uint8_t* p00 = row0 + x0 * 3;
+      const uint8_t* p01 = row0 + x1 * 3;
+      const uint8_t* p10 = row1 + x0 * 3;
+      const uint8_t* p11 = row1 + x1 * 3;
+      uint8_t* out = out_row + static_cast<size_t>(dx) * 3u;
+      for (int c = 0; c < 3; ++c) {
+        const int top = static_cast<int>(p00[c]) * inv_wx + static_cast<int>(p01[c]) * wx;
+        const int bot = static_cast<int>(p10[c]) * inv_wx + static_cast<int>(p11[c]) * wx;
+        const int val = (top * inv_wy + bot * wy + (1 << 21)) >> 22;
+        out[c] = static_cast<uint8_t>(std::clamp(val, 0, 255));
+      }
+    }
+  }
+}
+
+static void test_resize_rgb_bilinear_mt() {
+  struct Case { int sw, sh, dw, dh; };
+  const Case cases[] = {
+      {800, 600, 448, 448},
+      {1920, 1080, 448, 448},
+      {100, 75, 448, 448},
+      {32, 32, 16, 16},
+  };
+  for (const auto& cs : cases) {
+    std::vector<uint8_t> src(static_cast<size_t>(cs.sw) * static_cast<size_t>(cs.sh) * 3u);
+    for (size_t i = 0; i < src.size(); ++i) {
+      src[i] = static_cast<uint8_t>((i * 37u + (i >> 3) * 13u) & 0xFFu);
+    }
+    std::vector<uint8_t> got(static_cast<size_t>(cs.dw) * static_cast<size_t>(cs.dh) * 3u, 0);
+    std::vector<uint8_t> ref(static_cast<size_t>(cs.dw) * static_cast<size_t>(cs.dh) * 3u, 0);
+    resize_rgb_bilinear(src.data(), cs.sw, cs.sh, got.data(), cs.dw, cs.dh);
+    reference_resize_rgb_bilinear(src.data(), cs.sw, cs.sh, ref.data(), cs.dw, cs.dh);
+    TEST_ASSERT(got == ref);
+  }
+}
+
+static void test_native_npu_lock() {
+  char tmpl[] = "/tmp/neomind-npu-lock-test-XXXXXX";
+  int tmp_fd = ::mkstemp(tmpl);
+  TEST_ASSERT(tmp_fd >= 0);
+  ::close(tmp_fd);
+  const std::string path(tmpl);
+
+  int fd1 = open_npu_lock_file(path);
+  int fd2 = open_npu_lock_file(path);
+  TEST_ASSERT(fd1 >= 0 && fd2 >= 0);
+
+  // Disabled mode is always an instant no-op even when fd1 holds the lock.
+  {
+    ScopedNpuLock hold(fd1, true);
+    TEST_ASSERT(hold.acquired() && !hold.aborted());
+    ScopedNpuLock disabled(fd2, false);
+    TEST_ASSERT(disabled.acquired() && !disabled.aborted());
+    ScopedNpuLock aborted(fd2, true, []() { return true; });
+    TEST_ASSERT(!aborted.acquired() && aborted.aborted());
+  }
+
+  // Waiter blocks cleanly until background holder releases the lock.
+  std::atomic<bool> holder_locked{false};
+  std::thread holder([&]() {
+    ScopedNpuLock hold(fd1, true);
+    TEST_ASSERT(hold.acquired());
+    holder_locked.store(true, std::memory_order_release);
+    std::this_thread::sleep_for(std::chrono::milliseconds(60));
+  });
+  while (!holder_locked.load(std::memory_order_acquire)) {
+    std::this_thread::sleep_for(std::chrono::milliseconds(1));
+  }
+  const auto t0 = std::chrono::steady_clock::now();
+  {
+    ScopedNpuLock waiter(fd2, true);
+    const auto elapsed_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                                std::chrono::steady_clock::now() - t0)
+                                .count();
+    TEST_ASSERT(waiter.acquired() && !waiter.aborted());
+    TEST_ASSERT(elapsed_ms >= 35);
+  }
+  holder.join();
+
+  ::close(fd1);
+  ::close(fd2);
+  ::unlink(path.c_str());
+}
+
+static void test_dmc_booster() {
+  // 1. Mode parsing & snapping.
+  const std::vector<int64_t> freqs = {540000000, 1320000000, 1968000000, 2736000000};
+  TEST_ASSERT(parse_dmc_boost_target("auto", freqs, 2736000000) == 2736000000);
+  TEST_ASSERT(parse_dmc_boost_target("max", freqs, 2736000000) == 2736000000);
+  TEST_ASSERT(parse_dmc_boost_target("on", freqs, 2736000000) == 2736000000);
+  TEST_ASSERT(parse_dmc_boost_target("balanced", freqs, 2736000000) == 1968000000);
+  TEST_ASSERT(parse_dmc_boost_target("off", freqs, 2736000000) == 0);
+  TEST_ASSERT(parse_dmc_boost_target("0", freqs, 2736000000) == 0);
+  TEST_ASSERT(parse_dmc_boost_target("1900", freqs, 2736000000) == 1968000000);
+  TEST_ASSERT(parse_dmc_boost_target("3000", freqs, 2736000000) == 2736000000);
+  TEST_ASSERT(parse_dmc_boost_target("1968000000", freqs, 2736000000) == 1968000000);
+  TEST_ASSERT(parse_dmc_boost_target("auto", freqs, 1968000000) == 1968000000);
+
+  // 2. Fail-open on missing sysfs dir.
+  {
+    DmcBooster missing;
+    DmcBoostConfig bad;
+    bad.sysfs_dir = "/tmp/neomind-nonexistent-dmc-dir-xyz";
+    bad.lease_dir = "/tmp/neomind-nonexistent-dmc-lease-xyz";
+    TEST_ASSERT(!missing.init(bad));
+    TEST_ASSERT(!missing.enabled());
+    ScopedDmcBoost g(missing);
+    TEST_ASSERT(!missing.is_boosted());
+  }
+
+  // Create fake sysfs / thermal / lease hierarchy in /tmp.
+  const std::string root = "/tmp/neomind-dmc-test-" + std::to_string(static_cast<long long>(::getpid()));
+  const std::string sysfs = root + "/dmc";
+  const std::string therm = root + "/thermal";
+  const std::string tz0 = therm + "/thermal_zone0";
+  const std::string lease = root + "/lease";
+  TEST_ASSERT(std::system(("rm -rf " + root + " && mkdir -p " + sysfs + " " + tz0 + " " + lease).c_str()) == 0);
+  auto create_fake = [](const std::string& p, const std::string& content) {
+    FILE* f = std::fopen(p.c_str(), "wb");
+    TEST_ASSERT(f != nullptr);
+    std::string s = content + "\n";
+    TEST_ASSERT(std::fwrite(s.data(), 1, s.size(), f) == s.size());
+    std::fclose(f);
+  };
+  create_fake(sysfs + "/available_frequencies", "540000000 1320000000 1968000000 2736000000");
+  create_fake(sysfs + "/max_freq", "2736000000");
+  create_fake(sysfs + "/min_freq", "540000000");
+  create_fake(tz0 + "/temp", "48000");
+
+  auto read_min = [&]() {
+    int64_t v = 0;
+    TEST_ASSERT(dmc_read_i64_file(sysfs + "/min_freq", v));
+    return v;
+  };
+
+  // 3. Lifecycle: idle untouched -> boost -> hold -> auto-restore -> re-boost.
+  {
+    DmcBooster b;
+    DmcBoostConfig cfg;
+    cfg.mode = "auto";
+    cfg.hold_ms = 120;
+    cfg.sysfs_dir = sysfs;
+    cfg.thermal_dir = therm;
+    cfg.lease_dir = lease;
+    TEST_ASSERT(b.init(cfg));
+    TEST_ASSERT(b.enabled() && b.target_mhz() == 2736 && !b.is_boosted());
+    TEST_ASSERT(read_min() == 540000000);
+    {
+      ScopedDmcBoost g(b);
+      TEST_ASSERT(b.is_boosted());
+      TEST_ASSERT(read_min() == 2736000000);
+      TEST_ASSERT(b.activations() == 1);
+    }
+    // Still boosted immediately after release (within hold window).
+    TEST_ASSERT(b.is_boosted());
+    TEST_ASSERT(read_min() == 2736000000);
+    std::this_thread::sleep_for(std::chrono::milliseconds(220));
+    TEST_ASSERT(!b.is_boosted());
+    TEST_ASSERT(read_min() == 540000000);
+
+    // Re-acquire boosts again (activations == 2), shutdown mid-hold restores immediately.
+    {
+      ScopedDmcBoost g(b);
+      TEST_ASSERT(read_min() == 2736000000);
+      TEST_ASSERT(b.activations() == 2);
+    }
+    b.shutdown();
+    TEST_ASSERT(!b.is_boosted());
+    TEST_ASSERT(read_min() == 540000000);
+  }
+
+  // 4. Thermal guard with hysteresis.
+  {
+    DmcBooster b;
+    DmcBoostConfig cfg;
+    cfg.mode = "auto";
+    cfg.hold_ms = 0;
+    cfg.sysfs_dir = sysfs;
+    cfg.thermal_dir = therm;
+    cfg.lease_dir = lease;
+    TEST_ASSERT(b.init(cfg));
+    TEST_ASSERT(dmc_write_i64_file(tz0 + "/temp", 82000));
+    {
+      ScopedDmcBoost g(b);
+      TEST_ASSERT(!b.is_boosted());
+      TEST_ASSERT(read_min() == 540000000);
+    }
+    // Still throttled at 77 C (above 75 C resume threshold).
+    TEST_ASSERT(dmc_write_i64_file(tz0 + "/temp", 77000));
+    {
+      ScopedDmcBoost g(b);
+      TEST_ASSERT(!b.is_boosted());
+      TEST_ASSERT(read_min() == 540000000);
+    }
+    // Resumes below 75 C.
+    TEST_ASSERT(dmc_write_i64_file(tz0 + "/temp", 74000));
+    {
+      ScopedDmcBoost g(b);
+      TEST_ASSERT(b.is_boosted());
+      TEST_ASSERT(read_min() == 2736000000);
+    }
+    TEST_ASSERT(read_min() == 540000000);
+    b.shutdown();
+  }
+
+  // 5. Multi-instance lease safety + dead orphan lease reaping.
+  {
+    // Plant an unlocked orphan lease file simulating a crashed process.
+    const std::string orphan = lease + "/lease.999999.1";
+    create_fake(orphan, "2736000000");
+
+    DmcBooster a, b;
+    DmcBoostConfig ca, cb;
+    ca.mode = "auto";
+    ca.hold_ms = 0;
+    ca.sysfs_dir = sysfs;
+    ca.thermal_dir = therm;
+    ca.lease_dir = lease;
+    cb = ca;
+    cb.mode = "balanced";
+    TEST_ASSERT(a.init(ca));
+    TEST_ASSERT(b.init(cb));
+    TEST_ASSERT(a.target_mhz() == 2736 && b.target_mhz() == 1968);
+
+    a.acquire();
+    TEST_ASSERT(read_min() == 2736000000);
+    TEST_ASSERT(::access(orphan.c_str(), F_OK) != 0);  // orphan reaped
+    b.acquire();
+    TEST_ASSERT(read_min() == 2736000000);
+    a.release();
+    TEST_ASSERT(read_min() == 1968000000);  // steps down to B, does not stomp to 540
+    b.release();
+    TEST_ASSERT(read_min() == 540000000);   // all released -> baseline restored
+    a.shutdown();
+    b.shutdown();
+  }
+
+  (void)std::system(("rm -rf " + root).c_str());
+}
+
 int main() {
   test_spark_prompt();
   test_chatml_prompt_and_image_helpers();
@@ -741,6 +1077,10 @@ int main() {
   test_sampler_large_vocab_paths();
   test_sampler_reset_and_streaming_topk();
   test_require_tool_prefilled_prefix_and_parser();
+  test_vision_cache();
+  test_resize_rgb_bilinear_mt();
+  test_native_npu_lock();
+  test_dmc_booster();
   std::printf("All clean-room neomind-rkllm-server component unit tests PASSED.\n");
   return 0;
 }

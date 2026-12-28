@@ -506,6 +506,182 @@ void test_image_preprocess_nonsquare_ref() {
   CHECK(std::fabs(mean) < 0.25f);
 }
 
+void test_multibucket_and_16x16_vision() {
+  // Bucket selection boundary checks.
+  const std::vector<int> buckets = {128, 256, 512};
+  CHECK(d1_select_bucket(buckets, 0) == -1);
+  CHECK(d1_select_bucket(buckets, 1) == 128);
+  CHECK(d1_select_bucket(buckets, 128) == 128);
+  CHECK(d1_select_bucket(buckets, 129) == 256);
+  CHECK(d1_select_bucket(buckets, 256) == 256);
+  CHECK(d1_select_bucket(buckets, 257) == 512);
+  CHECK(d1_select_bucket(buckets, 512) == 512);
+  CHECK(d1_select_bucket(buckets, 513) == -1);
+  CHECK(d1_select_bucket({}, 10) == -1);
+
+  // 16x16 vision prefix token count & packing into <= 256 tokens.
+  MockD1Tokenizer tok;
+  std::string pref64 = d1_prefix_text(tok, nlohmann::ordered_json(nullptr), 1, 64);
+  auto p64 = tok.encode(pref64);
+  int img_cnt = 0;
+  for (int32_t id : p64) if (id == kD1ImageTokenId) ++img_cnt;
+  CHECK(img_cnt == 64);
+
+  ParsedD1Request req;
+  std::string err;
+  nlohmann::ordered_json body = {
+      {"files", {"data:image/jpeg;base64,/9j/"}},
+      {"questions", {
+          {"has_bus", {{"type", "noul"}, {"instructions", "Is there a bus?"}}},
+          {"has_people", {{"type", "noul"}, {"instructions", "Are there people?"}}},
+          {"setting", {{"type", "choice"}, {"instructions", "Where?"},
+                       {"criteria", {{"street", "Outdoor street"}, {"indoor", "Inside"}}}}},
+          {"bus_box", {{"type", "box"}, {"instructions", "Locate the bus."}}},
+      }},
+  };
+  CHECK(parse_d1_systemone_request(body, req, err));
+  std::vector<D1Pass> passes;
+  CHECK(pack_d1_passes(tok, req, passes, err, 512, 64));
+  CHECK(passes.size() == 1);
+  // MockD1Tokenizer emits 1 token per space/punctuation byte, so compare exact 64 vs 144 delta
+  // instead of assuming BPE compression on the synthetic mock tokenizer.
+  std::vector<D1Pass> passes144;
+  CHECK(pack_d1_passes(tok, req, passes144, err, 512, 144));
+  CHECK(passes144.size() == 1);
+  CHECK(passes144[0].token_ids.size() - passes[0].token_ids.size() == 80u);
+  CHECK(passes144[0].state_len - passes[0].state_len == 80);
+
+  // Bit-exact mask verification across buckets 128, 256, 512.
+  const uint16_t zero_h = d1_fp16_from_f32(0.0f);
+  const uint16_t neg_h = d1_fp16_from_f32(kD1MaskNeg);
+  for (int blen : {128, 256, 512}) {
+    const int n = std::min(blen - 10, 180);
+    const int slen = 30;
+    D1Pass pass;
+    pass.state_len = slen;
+    pass.token_ids.assign(static_cast<size_t>(n), 1);
+    pass.question_ids.assign(static_cast<size_t>(n), -1);
+    for (int i = slen; i < n; ++i) {
+      pass.question_ids[static_cast<size_t>(i)] = (i < slen + 40) ? 1 : 2;
+    }
+    std::vector<uint16_t> fm(static_cast<size_t>(blen) * blen);
+    std::vector<uint16_t> sm(static_cast<size_t>(blen) * blen);
+    build_d1_masks(pass, fm.data(), sm.data(), blen);
+    for (int qi = 0; qi < blen; ++qi) {
+      for (int ki = 0; ki < blen; ++ki) {
+        uint16_t exp_f, exp_s;
+        if (qi >= n) {
+          exp_f = exp_s = (ki == qi) ? zero_h : neg_h;
+        } else if (ki >= n) {
+          exp_f = exp_s = neg_h;
+        } else {
+          bool full_ok = (qi < slen) || (ki < slen) ||
+                         (pass.question_ids[static_cast<size_t>(qi)] ==
+                          pass.question_ids[static_cast<size_t>(ki)]);
+          bool sld_ok = (ki <= qi) && (ki > qi - kD1SlidingWindow);
+          exp_f = full_ok ? zero_h : neg_h;
+          exp_s = sld_ok ? zero_h : neg_h;
+        }
+        const size_t idx = static_cast<size_t>(qi) * blen + static_cast<size_t>(ki);
+        CHECK(fm[idx] == exp_f);
+        CHECK(sm[idx] == exp_s);
+      }
+    }
+  }
+
+  // Generalized 256x256 (16x16 = 256 patches) preprocessing.
+  std::vector<uint8_t> white(64 * 48 * 3, 255);
+  std::vector<uint16_t> out256(256u * kD1VisionPatchDim);
+  CHECK(d1_preprocess_image_fp16(white.data(), 64, 48, 256, out256.data()));
+  for (uint16_t h : out256) {
+    CHECK(std::fabs(d1_f32_from_fp16(h) - 1.0f) < 1e-3f);
+  }
+  // Reject non-multiple of 32.
+  CHECK(!d1_preprocess_image_fp16(white.data(), 64, 48, 250, out256.data()));
+
+  constexpr int W = 640, H = 480;
+  std::vector<uint8_t> img(static_cast<size_t>(W) * H * 3);
+  for (int y = 0; y < H; ++y) {
+    for (int x = 0; x < W; ++x) {
+      size_t p = (static_cast<size_t>(y) * W + x) * 3;
+      img[p + 0] = static_cast<uint8_t>((x * 3 + y) % 256);
+      img[p + 1] = static_cast<uint8_t>((x + y * 5) % 256);
+      img[p + 2] = static_cast<uint8_t>((x * 7 + y * 2) % 256);
+    }
+  }
+  CHECK(d1_preprocess_image_fp16(img.data(), W, H, 256, out256.data()));
+  for (size_t p = 0; p < 256; ++p) {
+    const uint16_t* base = out256.data() + p * kD1VisionPatchDim;
+    for (size_t ch = 0; ch < 3; ++ch) {
+      const uint16_t* t0 = base + ch * 512;
+      const uint16_t* t1 = t0 + 256;
+      for (size_t i = 0; i < 256; ++i) CHECK(t0[i] == t1[i]);
+    }
+  }
+  for (uint16_t h : out256) {
+    float v = d1_f32_from_fp16(h);
+    CHECK(std::isfinite(v) && v >= -1.001f && v <= 1.001f);
+  }
+}
+
+void test_gather_slot_hidden_and_batch_readout() {
+  constexpr int S = 12;
+  constexpr size_t H = 64;
+  constexpr size_t V = 16;
+  constexpr size_t PADDED_STRIDE = 80;
+  std::vector<uint16_t> emb(V * H);
+  for (size_t v = 0; v < V; ++v) {
+    for (size_t d = 0; d < H; ++d) {
+      emb[v * H + d] = d1_fp16_from_f32(std::sin(static_cast<float>(v * 7 + d * 3)) * 0.25f);
+    }
+  }
+  std::vector<uint16_t> full_contig(static_cast<size_t>(S) * H);
+  std::vector<uint16_t> full_padded(static_cast<size_t>(S) * PADDED_STRIDE, d1_fp16_from_f32(-99.0f));
+  for (int s = 0; s < S; ++s) {
+    for (size_t d = 0; d < H; ++d) {
+      uint16_t val = d1_fp16_from_f32(std::cos(static_cast<float>(s * 5 + d * 2)) * 0.4f);
+      full_contig[static_cast<size_t>(s) * H + d] = val;
+      full_padded[static_cast<size_t>(s) * PADDED_STRIDE + d] = val;
+    }
+  }
+  const std::vector<int32_t> slot_pos = {0, 5, 11, 5};
+  std::vector<uint16_t> g_contig, g_padded;
+  std::string err;
+  CHECK(d1_gather_slot_hidden_fp16(full_contig.data(), S, H, H, slot_pos, g_contig, err));
+  CHECK(d1_gather_slot_hidden_fp16(full_padded.data(), S, PADDED_STRIDE, H, slot_pos, g_padded, err));
+  CHECK(g_contig.size() == slot_pos.size() * H);
+  CHECK(g_contig == g_padded);
+
+  // Out-of-bounds slot positions must be rejected.
+  std::vector<uint16_t> g_bad;
+  CHECK(!d1_gather_slot_hidden_fp16(full_contig.data(), S, H, H, {S}, g_bad, err));
+  CHECK(!d1_gather_slot_hidden_fp16(full_contig.data(), S, H, H, {-1}, g_bad, err));
+  CHECK(!d1_gather_slot_hidden_fp16(full_contig.data(), S, H - 1, H, {0}, g_bad, err));
+
+  // Verify exact numerical match through compute_d1_batch_slot_probs.
+  std::vector<D1SlotSpec> slots(slot_pos.size());
+  std::vector<float> temps = {1.2f, 1.0f, 1.5f, 1.0f};
+  for (size_t i = 0; i < slots.size(); ++i) {
+    slots[i].tempered = (i % 2 == 0);
+    slots[i].candidate_groups = {{1}, {2}, {3}};
+    slots[i].unique_tokens = {1, 2, 3};
+    slots[i].group_indices = {{0}, {1}, {2}};
+  }
+  std::vector<std::vector<double>> probs_g, probs_ref;
+  CHECK(compute_d1_batch_slot_probs(g_padded.data(), emb.data(), V, H, slots, temps, probs_g, err));
+  CHECK(probs_g.size() == slot_pos.size());
+  for (size_t i = 0; i < slot_pos.size(); ++i) {
+    std::vector<float> h_f32(H);
+    const uint16_t* row = full_contig.data() + static_cast<size_t>(slot_pos[i]) * H;
+    for (size_t d = 0; d < H; ++d) h_f32[d] = d1_f32_from_fp16(row[d]);
+    std::vector<double> single_p;
+    CHECK(compute_d1_slot_probs(h_f32.data(), emb.data(), V, H, slots[i], temps[i], single_p, err));
+    for (size_t j = 0; j < single_p.size(); ++j) {
+      CHECK(std::fabs(probs_g[i][j] - single_p[j]) < 1e-6);
+    }
+  }
+}
+
 }  // namespace
 
 int main() {
@@ -516,9 +692,11 @@ int main() {
   test_masks_bit_exact();
   test_sparse_readout_matches_full_vocab();
   test_batch_readout_matches_scalar();
+  test_gather_slot_hidden_and_batch_readout();
   test_answers_and_box_halton();
   test_image_preprocess();
   test_image_preprocess_nonsquare_ref();
+  test_multibucket_and_16x16_vision();
   std::printf("[PASS] test_d1_decision: all tests passed\n");
   return 0;
 }

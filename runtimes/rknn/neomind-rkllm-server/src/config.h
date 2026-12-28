@@ -8,7 +8,7 @@
 
 namespace neomind_rkllm {
 
-inline constexpr const char* kServerVersion = "0.5.8";
+inline constexpr const char* kServerVersion = "0.5.9";
 
 struct ServerConfig {
   std::string model_path;
@@ -76,6 +76,12 @@ struct ServerConfig {
   int max_connections = 32;
   int max_queue = 8;
   int max_image_pixels = 16777216;  // 4096x4096 safety ceiling
+  int vision_cache_mb = 16;         // 0 = disable vision embedding cache
+  bool npu_lock = true;             // cross-process flock for native /dev/rknpu3 only
+  std::string dmc_boost = "auto";   // auto|max|balanced|off|MHz (native /dev/rknpu3 only)
+  bool dmc_boost_explicit = false;
+  int dmc_boost_hold_ms = 3000;     // idle hold window before restoring baseline min_freq
+  bool dmc_boost_hold_explicit = false;
   bool verbose = false;
 };
 

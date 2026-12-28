@@ -615,6 +615,13 @@ void HttpServer::handle_client(int client_fd) {
                {"supports_thinking", !engine_.is_decision_mode() && supports_thinking},
            }},
       };
+      if (engine_.has_vision()) {
+        props["vision_cache_entries"] = engine_.vision_cache_entries();
+        props["vision_cache_hits"] = engine_.vision_cache_hits();
+      }
+      props["dmc_boost_enabled"] = engine_.dmc_boost_enabled();
+      props["dmc_boost_target_mhz"] = engine_.dmc_boost_target_mhz();
+      props["dmc_boost_activations"] = engine_.dmc_boost_activations();
       if (engine_.is_decision_mode()) {
         props["decision_arch"] = engine_.is_d1_decision() ? "d1" : "intern";
         props["decision_temp"] = engine_.decision_temp();
@@ -623,6 +630,13 @@ void HttpServer::handle_client(int client_fd) {
             engine_.is_d1_decision()
                 ? nlohmann::json::array({"noul", "choice", "score", "number", "box", "boxes"})
                 : nlohmann::json::array({"noul", "choice", "score"});
+        if (engine_.is_d1_decision()) {
+          props["decision_buckets"] = engine_.d1_buckets();
+          if (engine_.has_vision()) {
+            props["decision_vision_size"] = engine_.d1_vision_size();
+            props["decision_vision_tokens"] = engine_.d1_image_tokens();
+          }
+        }
       }
       send_json_response(client_fd, 200, "OK", props, reply_keep_alive);
       if (!reply_keep_alive) return;
