@@ -174,11 +174,14 @@ bool pack_d1_passes(
     int image_tokens = kD1ImageTokens);
 
 // Build [bucket_len, bucket_len] FP16 full_attn_mask and sliding_attn_mask (row-major).
+// When transposed=false: [1, 1, S, S] layout (row=qi, col=ki).
+// When transposed=true:  [1, S, 1, S] layout (row=ki, col=qi) to avoid NPU C=1 padding bloat.
 void build_d1_masks(
     const D1Pass& pass,
     uint16_t* full_mask_fp16,
     uint16_t* sliding_mask_fp16,
-    int bucket_len = kD1BucketLen);
+    int bucket_len = kD1BucketLen,
+    bool transposed = false);
 
 // Sparse dot-product readout over ONLY slot.unique_tokens (mathematically identical
 // to full-vocabulary log-softmax followed by restricted softmax).

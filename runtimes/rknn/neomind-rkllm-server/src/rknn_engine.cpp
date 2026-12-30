@@ -266,6 +266,7 @@ void RknnEngine::shutdown() {
     d1_text_num_inputs_ = 8;
     d1_text_has_slot_gather_ = true;
     d1_rope_prefix_compatible_ = true;
+    d1_mask_transposed_ = false;
     d1_max_bucket_len_ = kD1BucketLen;
     d1_vis_size_ = kD1VisionSize;
     d1_vis_patches_ = kD1VisionPatches;
@@ -4002,6 +4003,32 @@ int RknnEngine::init_d1_decision_mode() {
   d1_active_shape_id_ = -1;
   d1_text_num_inputs_ = 8;
   d1_text_has_slot_gather_ = true;
+  d1_mask_transposed_ = false;
+  auto classify_d1_mask_attr = [](const rknn3_tensor_attr& a, int seq_len, bool& out_transposed) -> bool {
+    if (seq_len <= 0 || a.n_dims != 4 || a.shape[0] != 1u ||
+        a.dtype != RKNN3_TENSOR_FLOAT16 || a.layout != RKNN3_TENSOR_NCHW) {
+      return false;
+    }
+    const uint64_t expected_elems = static_cast<uint64_t>(seq_len) * static_cast<uint64_t>(seq_len);
+    if (a.n_elems != expected_elems || a.aligned_size < expected_elems * 2u) {
+      return false;
+    }
+    if (a.shape[1] == 1u && static_cast<int>(a.shape[2]) == seq_len &&
+        static_cast<int>(a.shape[3]) == seq_len) {
+      out_transposed = false;
+      return true;
+    }
+    if (static_cast<int>(a.shape[1]) == seq_len && a.shape[2] == 1u &&
+        static_cast<int>(a.shape[3]) == seq_len) {
+      if (a.n_stride >= 4 &&
+          (a.stride[1] != static_cast<uint32_t>(seq_len) || a.stride[3] != 1u)) {
+        return false;
+      }
+      out_transposed = true;
+      return true;
+    }
+    return false;
+  };
   {
     rknn3_input_output_num io_num{};
     ret = rknn3_query(ctx_, RKNN3_QUERY_IN_OUT_NUM, &io_num, sizeof(io_num));
@@ -4030,17 +4057,36 @@ int RknnEngine::init_d1_decision_mode() {
         std::fprintf(stderr, "[d1-text] RKNN3_QUERY_DYNAMIC_SHAPE_INFO failed ret=%d\n", ret);
         return ret;
       }
+      bool mask_mode_set = false;
       for (uint32_t s = 0; s < sc.n_shapes; ++s) {
         D1TextBucket b;
         b.shape_id = infos[s].shape_id;
         b.in_attrs.assign(infos[s].input_attrs, infos[s].input_attrs + io_num.n_input);
         b.out_attrs.assign(infos[s].output_attrs, infos[s].output_attrs + io_num.n_output);
         b.seq_len = static_cast<int>(b.in_attrs[0].shape[1]);
+        bool t1 = false, t2 = false;
         if (b.seq_len <= 0 ||
-            static_cast<int>(b.in_attrs[1].shape[2]) != b.seq_len ||
-            static_cast<int>(b.in_attrs[1].shape[3]) != b.seq_len) {
-          std::fprintf(stderr, "[d1-text] invalid dynamic bucket shape_id=%d seq=%d mask=[%u,%u]\n",
-                       b.shape_id, b.seq_len, b.in_attrs[1].shape[2], b.in_attrs[1].shape[3]);
+            !classify_d1_mask_attr(b.in_attrs[1], b.seq_len, t1) ||
+            !classify_d1_mask_attr(b.in_attrs[2], b.seq_len, t2) ||
+            t1 != t2) {
+          std::fprintf(stderr,
+                       "[d1-text] invalid dynamic bucket shape_id=%d seq=%d "
+                       "mask1=[%u,%u,%u,%u] layout=%d mask2=[%u,%u,%u,%u] layout=%d\n",
+                       b.shape_id, b.seq_len,
+                       b.in_attrs[1].shape[0], b.in_attrs[1].shape[1],
+                       b.in_attrs[1].shape[2], b.in_attrs[1].shape[3],
+                       static_cast<int>(b.in_attrs[1].layout),
+                       b.in_attrs[2].shape[0], b.in_attrs[2].shape[1],
+                       b.in_attrs[2].shape[2], b.in_attrs[2].shape[3],
+                       static_cast<int>(b.in_attrs[2].layout));
+          return -1;
+        }
+        if (!mask_mode_set) {
+          d1_mask_transposed_ = t1;
+          mask_mode_set = true;
+        } else if (d1_mask_transposed_ != t1) {
+          std::fprintf(stderr, "[d1-text] mask layout mismatch across buckets at shape_id=%d\n",
+                       b.shape_id);
           return -1;
         }
         d1_text_buckets_.push_back(std::move(b));
@@ -4054,13 +4100,22 @@ int RknnEngine::init_d1_decision_mode() {
       D1TextBucket b;
       b.shape_id = -1;
       b.seq_len = static_cast<int>(in_a[0].shape[1]);
+      bool t1 = false, t2 = false;
       if (b.seq_len <= 0 ||
-          static_cast<int>(in_a[1].shape[2]) != b.seq_len ||
-          static_cast<int>(in_a[1].shape[3]) != b.seq_len) {
-        std::fprintf(stderr, "[d1-text] invalid static shape seq=%d mask=[%u,%u]\n",
-                     b.seq_len, in_a[1].shape[2], in_a[1].shape[3]);
+          !classify_d1_mask_attr(in_a[1], b.seq_len, t1) ||
+          !classify_d1_mask_attr(in_a[2], b.seq_len, t2) ||
+          t1 != t2) {
+        std::fprintf(stderr,
+                     "[d1-text] invalid static shape seq=%d "
+                     "mask1=[%u,%u,%u,%u] layout=%d mask2=[%u,%u,%u,%u] layout=%d\n",
+                     b.seq_len,
+                     in_a[1].shape[0], in_a[1].shape[1], in_a[1].shape[2], in_a[1].shape[3],
+                     static_cast<int>(in_a[1].layout),
+                     in_a[2].shape[0], in_a[2].shape[1], in_a[2].shape[2], in_a[2].shape[3],
+                     static_cast<int>(in_a[2].layout));
         return -1;
       }
+      d1_mask_transposed_ = t1;
       b.in_attrs = std::move(in_a);
       b.out_attrs = std::move(out_a);
       d1_text_buckets_.push_back(std::move(b));
@@ -4213,6 +4268,16 @@ int RknnEngine::init_d1_decision_mode() {
   const size_t init_rope_bytes = static_cast<size_t>(d1_max_bucket_len_) * 128u * 2u;
   for (size_t r = 0; r < 4; ++r) {
     size_t idx = 3 + r;
+    if (!d1_text_ins_[idx].mem || d1_text_ins_[idx].mem->size < init_rope_bytes ||
+        max_in_aligned[idx] < init_rope_bytes) {
+      std::fprintf(stderr,
+                   "[d1] RoPE IN[%zu] buffer too small: mem=%llu aligned=%llu need=%zu\n",
+                   idx,
+                   static_cast<unsigned long long>(d1_text_ins_[idx].mem ? d1_text_ins_[idx].mem->size : 0),
+                   static_cast<unsigned long long>(max_in_aligned[idx]),
+                   init_rope_bytes);
+      return -1;
+    }
     std::memset(d1_text_ins_[idx].mem->virt_addr, 0, max_in_aligned[idx]);
     std::memcpy(d1_text_ins_[idx].mem->virt_addr, d1_rope_bufs_[r].data(), init_rope_bytes);
     ret = rknn3_mem_sync(ctx_, d1_text_ins_[idx].mem, RKNN3_MEMORY_SYNC_TO_DEVICE);
@@ -4237,12 +4302,13 @@ int RknnEngine::init_d1_decision_mode() {
   }
   std::fprintf(stderr,
                "[d1] ready alias=%s device=%s core_mask=0x%x buckets=[%s] dynamic=%s gather=%s "
-               "rope_prefix=%s max_slots=%d vision=%s vis_size=%d vis_tok=%d keep_vision=%s "
+               "rope_prefix=%s mask_layout=%s max_slots=%d vision=%s vis_size=%d vis_tok=%d keep_vision=%s "
                "shared_io=%s default_temp=%.4f\n",
                cfg_.model_alias.c_str(), resolved_device_id_.c_str(), llm_core_mask_,
                buckets_str.c_str(), d1_text_is_dynamic_ ? "yes" : "no",
                d1_text_has_slot_gather_ ? "npu" : "cpu",
-               d1_rope_prefix_compatible_ ? "yes" : "no", kD1MaxSlots,
+               d1_rope_prefix_compatible_ ? "yes" : "no",
+               d1_mask_transposed_ ? "1xSx1xS" : "1x1xSxS", kD1MaxSlots,
                has_vision_ ? "yes" : "no", d1_vis_size_, d1_image_tokens_,
                cfg_.keep_vision ? "yes" : "no", d1_vis_io_aliased_ ? "yes" : "no",
                d1_cal_.default_temp);
@@ -4294,6 +4360,8 @@ DecisionRunResult RknnEngine::run_d1_decision(
     }
   };
   const size_t n_imgs = parsed.image_data_urls.size();
+  const size_t img_embed_elems = static_cast<size_t>(d1_image_tokens_) * kD1HiddenDim;
+  const bool use_vis_cache = !vision_fixture_active();
   std::vector<DecodedImg> decoded_imgs;
   decoded_imgs.reserve(n_imgs);
   std::vector<std::vector<uint16_t>> owned_embeds(n_imgs);
@@ -4302,7 +4370,14 @@ DecisionRunResult RknnEngine::run_d1_decision(
   for (size_t im = 0; im < n_imgs; ++im) {
     const auto& url = parsed.image_data_urls[im];
     const ImageCacheKey key = hash_image_key(url.data(), url.size());
-    const bool hit = vision_cache_.get(key, owned_embeds[im]);
+    bool hit = false;
+    if (use_vis_cache && vision_cache_.get(key, owned_embeds[im])) {
+      if (owned_embeds[im].size() == img_embed_elems) {
+        hit = true;
+      } else {
+        owned_embeds[im].clear();
+      }
+    }
     DecodedImg d;
     d.key = key;
     if (hit) {
@@ -4408,7 +4483,6 @@ DecisionRunResult RknnEngine::run_d1_decision(
 
   // Step 1: Encode uncached images directly into vision input tensor buffer.
   std::vector<const std::vector<uint16_t>*> img_embeds(n_imgs, nullptr);
-  const size_t img_embed_elems = static_cast<size_t>(d1_image_tokens_) * kD1HiddenDim;
   const size_t img_embed_bytes = img_embed_elems * sizeof(uint16_t);
   const size_t vis_input_bytes =
       static_cast<size_t>(d1_vis_patches_) * kD1VisionPatchDim * sizeof(uint16_t);
@@ -4424,10 +4498,13 @@ DecisionRunResult RknnEngine::run_d1_decision(
       continue;
     }
     // Re-check cache in case a concurrent request populated this entry while we waited.
-    if (vision_cache_.get(di.key, owned_embeds[im])) {
-      ++cache_hits;
-      img_embeds[im] = &owned_embeds[im];
-      continue;
+    if (use_vis_cache && vision_cache_.get(di.key, owned_embeds[im])) {
+      if (owned_embeds[im].size() == img_embed_elems) {
+        ++cache_hits;
+        img_embeds[im] = &owned_embeds[im];
+        continue;
+      }
+      owned_embeds[im].clear();
     }
 
     const int64_t tv0 = now_us();
@@ -4505,7 +4582,9 @@ DecisionRunResult RknnEngine::run_d1_decision(
     }
     vision_run_ms += static_cast<double>(now_us() - tv0) / 1000.0;
 
-    vision_cache_.put(di.key, owned_embeds[im]);
+    if (use_vis_cache && owned_embeds[im].size() == img_embed_elems) {
+      vision_cache_.put(di.key, owned_embeds[im]);
+    }
     img_embeds[im] = &owned_embeds[im];
   }
 
@@ -4590,7 +4669,7 @@ DecisionRunResult RknnEngine::run_d1_decision(
     // Fill full_attn_mask (IN[1]) and sliding_attn_mask (IN[2]) without redundant full memset.
     uint16_t* fm = static_cast<uint16_t*>(d1_text_ins_[1].mem->virt_addr);
     uint16_t* sm = static_cast<uint16_t*>(d1_text_ins_[2].mem->virt_addr);
-    build_d1_masks(pass, fm, sm, bucket->seq_len);
+    build_d1_masks(pass, fm, sm, bucket->seq_len, d1_mask_transposed_);
     if (bucket->in_attrs[1].aligned_size > mask_bytes) {
       std::memset(reinterpret_cast<uint8_t*>(fm) + mask_bytes, 0,
                   bucket->in_attrs[1].aligned_size - mask_bytes);
@@ -4628,11 +4707,17 @@ DecisionRunResult RknnEngine::run_d1_decision(
           if (ret != RKNN3_SUCCESS) {
             shape_failed = true;
           } else {
-            d1_active_shape_id_ = bucket->shape_id;
             if (!d1_rope_prefix_compatible_) {
               const size_t rbytes = static_cast<size_t>(bucket->seq_len) * 128u * 2u;
               for (size_t r = 0; r < 4; ++r) {
                 size_t idx = 3 + r;
+                if (!d1_text_ins_[idx].mem || d1_text_ins_[idx].mem->size < rbytes ||
+                    d1_text_ins_[idx].mem->size < bucket->in_attrs[idx].aligned_size ||
+                    d1_rope_bufs_[r].size() < rbytes) {
+                  ret = -1;
+                  sync_failed = true;
+                  break;
+                }
                 if (bucket->in_attrs[idx].aligned_size > rbytes) {
                   std::memset(static_cast<uint8_t*>(d1_text_ins_[idx].mem->virt_addr) + rbytes, 0,
                               bucket->in_attrs[idx].aligned_size - rbytes);
@@ -4645,6 +4730,12 @@ DecisionRunResult RknnEngine::run_d1_decision(
                   break;
                 }
               }
+            }
+            if (sync_failed) {
+              // Force next pass to retry shape + RoPE upload.
+              d1_active_shape_id_ = -1;
+            } else {
+              d1_active_shape_id_ = bucket->shape_id;
             }
           }
         }

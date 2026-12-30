@@ -331,6 +331,7 @@ class RknnEngine {
   uint32_t d1_text_num_inputs_ = 8;
   bool d1_text_has_slot_gather_ = true;
   bool d1_rope_prefix_compatible_ = true;
+  bool d1_mask_transposed_ = false;
   int d1_max_bucket_len_ = kD1BucketLen;
   int d1_vis_size_ = kD1VisionSize;
   int d1_vis_patches_ = kD1VisionPatches;

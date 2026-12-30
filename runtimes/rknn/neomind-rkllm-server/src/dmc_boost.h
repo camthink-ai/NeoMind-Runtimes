@@ -105,6 +105,25 @@ inline bool dmc_write_i64_file(const std::string& path, int64_t val) {
   return dmc_write_text_file(path, std::to_string(val));
 }
 
+inline bool dmc_write_lease_file(const std::string& path, const std::string& val) {
+  int fd = ::open(path.c_str(), O_CREAT | O_WRONLY | O_TRUNC | O_CLOEXEC | O_NOFOLLOW, 0666);
+  if (fd < 0) return false;
+  (void)::fchmod(fd, 0666);
+  const std::string payload = val + "\n";
+  size_t done = 0;
+  while (done < payload.size()) {
+    ssize_t n = ::write(fd, payload.data() + done, payload.size() - done);
+    if (n < 0) {
+      if (errno == EINTR) continue;
+      ::close(fd);
+      return false;
+    }
+    done += static_cast<size_t>(n);
+  }
+  ::close(fd);
+  return true;
+}
+
 inline std::vector<int64_t> dmc_parse_freq_list(const std::string& raw) {
   std::vector<int64_t> freqs;
   size_t i = 0;
@@ -247,7 +266,7 @@ class DmcBooster {
     }
     (void)::chmod(cfg_.lease_dir.c_str(), 0777);
 
-    coord_fd_ = ::open(coord_lock_path_.c_str(), O_CREAT | O_RDWR | O_CLOEXEC, 0666);
+    coord_fd_ = ::open(coord_lock_path_.c_str(), O_CREAT | O_RDWR | O_CLOEXEC | O_NOFOLLOW, 0666);
     if (coord_fd_ < 0) {
       std::fprintf(stderr, "[dmc-boost] cannot open %s (errno=%d); running fail-open\n",
                    coord_lock_path_.c_str(), errno);
@@ -391,7 +410,7 @@ class DmcBooster {
       if (std::strncmp(ent->d_name, "lease.", 6) != 0) continue;
       if (own_lease_name_ == ent->d_name) continue;
       std::string p = cfg_.lease_dir + "/" + ent->d_name;
-      int fd = ::open(p.c_str(), O_RDWR | O_CLOEXEC);
+      int fd = ::open(p.c_str(), O_RDWR | O_CLOEXEC | O_NOFOLLOW);
       if (fd < 0) continue;
       if (::flock(fd, LOCK_EX | LOCK_NB) == 0) {
         // Dead process orphan: reap cleanly.
@@ -435,18 +454,17 @@ class DmcBooster {
       }
       int64_t stored_base = 0;
       const bool has_stored = dmc_read_i64_file(baseline_path_, stored_base) && stored_base > 0;
-      if (has_stored && cur_min >= max_freq_hz_ && avail_freqs_.front() < max_freq_hz_) {
-        // Preserve previous baseline if a prior process crashed while boosted.
+      if (has_stored && cur_min > stored_base) {
+        // Preserve previous baseline if a prior process crashed while boosted (including balanced/custom MHz).
         base_hz_ = stored_base;
       } else {
         base_hz_ = cur_min;
-        (void)dmc_write_i64_file(baseline_path_, base_hz_);
-        (void)::chmod(baseline_path_.c_str(), 0666);
+        (void)dmc_write_lease_file(baseline_path_, std::to_string(base_hz_));
       }
     }
 
     if (own_lease_fd_ < 0) {
-      own_lease_fd_ = ::open(own_lease_path_.c_str(), O_CREAT | O_RDWR | O_CLOEXEC, 0666);
+      own_lease_fd_ = ::open(own_lease_path_.c_str(), O_CREAT | O_RDWR | O_CLOEXEC | O_NOFOLLOW, 0666);
       if (own_lease_fd_ >= 0) {
         (void)::fchmod(own_lease_fd_, 0666);
         while (::flock(own_lease_fd_, LOCK_EX) != 0) {

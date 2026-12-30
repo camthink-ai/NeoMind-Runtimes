@@ -551,11 +551,11 @@ void test_multibucket_and_16x16_vision() {
   CHECK(passes144[0].token_ids.size() - passes[0].token_ids.size() == 80u);
   CHECK(passes144[0].state_len - passes[0].state_len == 80);
 
-  // Bit-exact mask verification across buckets 128, 256, 512.
+  // Bit-exact mask verification across buckets 128, 256, 512, 1024 (both [1,1,S,S] and [1,S,1,S]).
   const uint16_t zero_h = d1_fp16_from_f32(0.0f);
   const uint16_t neg_h = d1_fp16_from_f32(kD1MaskNeg);
-  for (int blen : {128, 256, 512}) {
-    const int n = std::min(blen - 10, 180);
+  for (int blen : {128, 256, 512, 1024}) {
+    const int n = blen - 10;
     const int slen = 30;
     D1Pass pass;
     pass.state_len = slen;
@@ -566,7 +566,10 @@ void test_multibucket_and_16x16_vision() {
     }
     std::vector<uint16_t> fm(static_cast<size_t>(blen) * blen);
     std::vector<uint16_t> sm(static_cast<size_t>(blen) * blen);
-    build_d1_masks(pass, fm.data(), sm.data(), blen);
+    std::vector<uint16_t> fm_t(static_cast<size_t>(blen) * blen);
+    std::vector<uint16_t> sm_t(static_cast<size_t>(blen) * blen);
+    build_d1_masks(pass, fm.data(), sm.data(), blen, false);
+    build_d1_masks(pass, fm_t.data(), sm_t.data(), blen, true);
     for (int qi = 0; qi < blen; ++qi) {
       for (int ki = 0; ki < blen; ++ki) {
         uint16_t exp_f, exp_s;
@@ -583,8 +586,11 @@ void test_multibucket_and_16x16_vision() {
           exp_s = sld_ok ? zero_h : neg_h;
         }
         const size_t idx = static_cast<size_t>(qi) * blen + static_cast<size_t>(ki);
+        const size_t idx_t = static_cast<size_t>(ki) * blen + static_cast<size_t>(qi);
         CHECK(fm[idx] == exp_f);
         CHECK(sm[idx] == exp_s);
+        CHECK(fm_t[idx_t] == fm[idx]);
+        CHECK(sm_t[idx_t] == sm[idx]);
       }
     }
   }

@@ -1060,6 +1060,28 @@ static void test_dmc_booster() {
     b.shutdown();
   }
 
+  // 6. Crash recovery in balanced mode (target < max_freq_hz_): baseline preserved & restored.
+  {
+    create_fake(sysfs + "/min_freq", "1968000000");
+    create_fake(lease + "/baseline", "540000000");
+    create_fake(lease + "/lease.888888.1", "1968000000");
+
+    DmcBooster b;
+    DmcBoostConfig cfg;
+    cfg.mode = "balanced";
+    cfg.hold_ms = 0;
+    cfg.sysfs_dir = sysfs;
+    cfg.thermal_dir = therm;
+    cfg.lease_dir = lease;
+    TEST_ASSERT(b.init(cfg));
+    b.acquire();
+    TEST_ASSERT(b.is_boosted());
+    TEST_ASSERT(read_min() == 1968000000);
+    b.release();
+    TEST_ASSERT(read_min() == 540000000);
+    b.shutdown();
+  }
+
   (void)std::system(("rm -rf " + root).c_str());
 }
 

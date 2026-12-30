@@ -8,7 +8,7 @@
 
 namespace neomind_rkllm {
 
-inline constexpr const char* kServerVersion = "0.5.9";
+inline constexpr const char* kServerVersion = "0.6.0";
 
 struct ServerConfig {
   std::string model_path;

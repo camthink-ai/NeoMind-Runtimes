@@ -1552,7 +1552,8 @@ void build_d1_masks(
     const D1Pass& pass,
     uint16_t* full_mask_fp16,
     uint16_t* sliding_mask_fp16,
-    int bucket_len) {
+    int bucket_len,
+    bool transposed) {
   if (bucket_len <= 0) bucket_len = kD1BucketLen;
   const uint16_t zero_h = d1_fp16_from_f32(0.0f);
   const uint16_t neg_h = d1_fp16_from_f32(kD1MaskNeg);
@@ -1562,6 +1563,41 @@ void build_d1_masks(
   std::vector<uint16_t> zero_row(static_cast<size_t>(bucket_len), zero_h);
   const size_t row_bytes = static_cast<size_t>(bucket_len) * sizeof(uint16_t);
 
+  if (transposed) {
+    // [1, S, 1, S] layout: row = ki (key index), col = qi (query index).
+    for (int ki = 0; ki < bucket_len; ++ki) {
+      uint16_t* frow = full_mask_fp16 + static_cast<size_t>(ki) * static_cast<size_t>(bucket_len);
+      uint16_t* srow = sliding_mask_fp16 + static_cast<size_t>(ki) * static_cast<size_t>(bucket_len);
+      if (ki >= n) {
+        std::memcpy(frow, neg_row.data(), row_bytes);
+        frow[ki] = zero_h;
+        std::memcpy(srow, frow, row_bytes);
+        continue;
+      }
+      // Sliding mask transposed: qi in [ki, min(n - 1, ki + kD1SlidingWindow - 1)].
+      std::memcpy(srow, neg_row.data(), row_bytes);
+      const int q_end = std::min(n - 1, ki + kD1SlidingWindow - 1);
+      std::memcpy(srow + ki, zero_row.data(),
+                  static_cast<size_t>(q_end - ki + 1) * sizeof(uint16_t));
+
+      // Full mask transposed (symmetric on [0, n) x [0, n)).
+      if (ki < slen) {
+        if (n > 0) std::memcpy(frow, zero_row.data(), static_cast<size_t>(n) * sizeof(uint16_t));
+      } else {
+        if (slen > 0) std::memcpy(frow, zero_row.data(), static_cast<size_t>(slen) * sizeof(uint16_t));
+        const int32_t qid_k = pass.question_ids[static_cast<size_t>(ki)];
+        for (int qi = slen; qi < n; ++qi) {
+          frow[qi] = (qid_k == pass.question_ids[static_cast<size_t>(qi)]) ? zero_h : neg_h;
+        }
+      }
+      if (n < bucket_len) {
+        std::memcpy(frow + n, neg_row.data(), static_cast<size_t>(bucket_len - n) * sizeof(uint16_t));
+      }
+    }
+    return;
+  }
+
+  // [1, 1, S, S] layout: row = qi (query index), col = ki (key index).
   for (int qi = 0; qi < bucket_len; ++qi) {
     uint16_t* frow = full_mask_fp16 + static_cast<size_t>(qi) * static_cast<size_t>(bucket_len);
     uint16_t* srow = sliding_mask_fp16 + static_cast<size_t>(qi) * static_cast<size_t>(bucket_len);
