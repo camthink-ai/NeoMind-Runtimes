@@ -1,4 +1,4 @@
-# RKNN3 Runtime (`neomind-rkllm-server`, Rockchip RK3572 / RK1828) — Active (`v0.5.9`)
+# RKNN3 Runtime (`neomind-rkllm-server`, Rockchip RK3572 / RK1828) — Active (`v0.6.0`)
 
 Clean-room OpenAI-compatible HTTP inference server (**CamThink NeoMind RKNN3 Runtime License**) for Rockchip
 RKNPU3 (`RK1828` coprocessor + `RK3572` host on-chip `/dev/rknpu3`), hosted cleanly without
@@ -9,7 +9,7 @@ redistributing any Rockchip proprietary binaries.
 - **Previous blocker (2026-10)**: Redistributing Rockchip's proprietary `librknn3_api.so` /
   `librknn3_api_rkcp.so` or wrapping AGPL/GPL-3.0 code was disallowed without written
   permission from Rockchip.
-- **Solution (`neomind-rkllm-server` v0.5.9)**:
+- **Solution (`neomind-rkllm-server` v0.6.0)**:
   1. Written from scratch by CamThink under the **CamThink NeoMind RKNN3 Runtime License** in `runtimes/rknn/neomind-rkllm-server/`
      (uses only Apache-2.0 headers/tokenizer from `airockchip/rknn3-model-zoo`, Apache-2.0 `mlc-ai/tokenizers-cpp`, MIT `nlohmann/json`, and MIT/PD `stb_image`).
   2. **Commercial Hardware Restriction**: Free for commercial & non-commercial use on official CamThink hardware and for non-commercial evaluation; **commercial use on non-CamThink hardware requires prior written authorization from CamThink (`https://www.camthink.ai`)**.
@@ -30,6 +30,7 @@ redistributing any Rockchip proprietary binaries.
 
 ## Verified RK3572 + RK1828 Benchmarks (`Spark-X2.6-1.7B-65536`, 64K ctx)
 
+- **`d1-2B` Transposed Mask `[1, S, 1, S]` & `mb1024` Full 10/10 System One (`v0.6.0`, `CamThink/d1-2B-RKNN3`)**: Adds backward-compatible transposed `[1, S, 1, S]` mask support (`build_d1_masks(..., transposed)` + strict `NCHW`/stride auto-detection), eliminating the RK1828 Core-0 `NC1HWC2` 16× channel padding bloat (`mb1024` Core-0 internal `107.00 → 23.01 MiB`, `-78.5%`; `mb512` `28.00 → 11.01 MiB`, `-60.7%`), plus balanced-mode DMC crash recovery and vision cache dimension guards. Verified co-residing with live **`Spark-X2.6-1.7B 64K`**: RK1828 `mb1024-tmask` (text-only, **`245.27 MB` free DDR**) passes **10/10 System One pillars (`1,810/1,810`, 0 overflow, 0 timeout)** (`stop_gate=94.2%`, `patrol_gate=96.0% skip`, `device_discovery=97.5%`, `im_agent_routing=100.0%` @ `259 ms` compact / `523 ms` dup, `skill_routing F1@3=68.8%`); RK1828 `mb512-tmask + 16×16 Vision` leaves **`272.18 MB` free DDR** (`+17 MB`, `65.5 ms` warm 1Q, `110.8 ms` cold / `66.8 ms` warm PNG vision); RK3572 native 1-core `mb1024-tmask` runs at **`1.13 GiB` `VmHWM`** (`235.0 ms` `128`, `997.1 ms` `512`, `2,123.6 ms` `1024`) and `mb512-tmask` at **`1.03 GiB` `VmHWM`**.
 - **`d1-2B` Multi-Bucket No-Gather + `16×16 W4A16` Vision (`v0.5.9`, `CamThink/d1-2B-RKNN3`)**: Eliminates the `588.95 ms` tail `GatherElements` NPU bottleneck by adding backward-compatible 7-input CPU gather (`d1_gather_slot_hidden_fp16`), `dlsym`-resolved `rknn3_mem_sync_range` partial bucket sync, dynamic multi-bucket `[128, 256, 512]` dispatch, `16×16` (`256×256 → 64 tok`) `W4A16` vision support (`-47%` weight / `1.29×–1.57×` faster raw vision), native RK3572 LPDDR DMC boost (`--dmc-boost`), `/dev/rknpu3` cross-process flock (`--npu-lock`), generalized LRU vision cache (`--vision-cache-mb`), and multi-threaded RGB bilinear resize. Verified on **RK1828 (8-core, triple-resident with live `Spark-X2.6-1.7B 64K`)**: **`62.1 ms` 1Q** (`text=55.4 ms`, **11.6× faster**), **`117.0 ms` 3Q packed**, **`243.9 ms` `S=512` 4Q**, **`221.2 ms` cold / `136.5 ms` warm `bus.jpg` (`~34 ms/q`)**, **`152.8 ms` `boxes(max=3)`**, **`260.35 MB` free DDR**. Verified on **RK3572 native 1-core `/dev/rknpu3`**: **`234.5 ms` 1Q** (**4.9× faster**), **`502.4 ms` 3Q packed**, **`1,022.0 ms` `S=512` 4Q**, **`614.3 ms` cold (`vis=82.2 ms`) / `520.5 ms` warm `bus.jpg`** (**6.0× faster**), **`1,208 MB` peak `VmHWM`**.
 - **Native `LiquidAI/d1-2B` KV-Free Decision Backend (`v0.5.8`, `CamThink/d1-2B-RKNN3`)**: Adds native HuggingFace `tokenizer.json` (`tokenizers-cpp`), `--decision-arch auto|intern|d1`, `--calibration`, precomputed RoPE `safetensors`, shared-internal + aliased Vision/Text I/O buffers for triple-residency with `Spark-X2.6-1.7B-65536` (`64K`), all 6 System One primitives (`noul`, `choice` incl. `multiple`, `score`, `number`, `box`, `boxes`), pre-decode 4-entry LRU vision cache, ARMv8.0-A NEON batched sparse readout, short-token cache pre-warm, and `/props` `decision_temp` sync fix. Verified on RK1828 (8-core) with `d1-2B (S=512 W4A16 text + 24×24 W8A16 Vision)`: `818–832 ms` text (1–3Q packed), `974.5 ms` cold / `844.9–848.8 ms` warm `bus.jpg` (`~140 ms/q` at 6Q), `872.2 ms` `boxes(max=3)`, `box IoU=0.9914` vs PT, `1095 MB` DDR used (`185.3 MB` free alongside `Spark-1.7B 64K`), `242.6 MB` host `VmRSS`, `50 °C`. Also verified on **RK3572 native 1-core `/dev/rknpu3`** (`d1-2b-rk3572`, no RK1828 required): `9.85 s` load, `3.1–3.3 s` text, `3.68 s` cold (`vis=376 ms`) / `3.15 s` warm `bus.jpg` (`--keep-vision on`, `shared_io=yes`), `box IoU=0.9892`, `1,315 MB` peak `VmHWM`, `0 MB` RK1828 DDR (zero contention with `:29375` `725–745 ms`).
 - **System One Incremental Prefill & Full Protocol Alignment (`v0.5.7`)**: Adds incremental multi-question decision prefill (`--decision-incremental`), `POST /v1/decisions` alias, `GET /v1/models` `architecture.decision_primitives` + `meta.n_ctx`, 1-key partial `noul.criteria`, `score_readout` (`mean`/`median`/`argmax`), `abstain_below`, `set_size`, image-only `state: null`, and explicit unsupported-primitive errors for `multiple`/`number`/`box`/`boxes`.
@@ -47,8 +48,8 @@ redistributing any Rockchip proprietary binaries.
   - `GET /slots`, `POST /tokenize`, `POST /detokenize`, `OPTIONS` CORS preflight, and `--api-key` Bearer enforcement
   - `POST /v1/chat/completions` & `POST /chat/completions` (SSE + non-stream, `image_url`, `input_image`, Anthropic `image.source.base64`, `llama-server` `image_data` + `[img-N]`, `input_audio` validation, `stop` sequences, `reasoning_format` `deepseek|auto|none`, `response_format` `json_object`/`json_schema`, `<think>` / `<|tool_call|>` parsing)
   - Common `llama-server` CLI aliases: `-c`/`--ctx-size`, `--alias`, `--mmproj`, `-n`/`--n-predict`, `--repeat-penalty`, `--reasoning-format`, `--api-key`, `-np`/`--parallel`, `--jinja`, `--no-webui`
-  - Archive SHA-256 (`neomind-rkllm-server-v0.5.9-linux-aarch64-rknn3.tar.gz`): `10d2ede35e0ba7482447d26d2cf5a83ddd0b252b264bc994197e4d91e1421a0c`
-  - `-v` / `--version` -> `neomind-rkllm-server version: 0.5.9 (rknn3)`
+  - Archive SHA-256 (`neomind-rkllm-server-v0.6.0-linux-aarch64-rknn3.tar.gz`): `d840cd844793a3e8060418d380bf30d37b01b36ab6c79b8a4103638e99bef81b`
+  - `-v` / `--version` -> `neomind-rkllm-server version: 0.6.0 (rknn3)`
 
 ## Device Integration in NeoMind `v1.4.6+`
 
